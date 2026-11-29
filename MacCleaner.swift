@@ -15,6 +15,17 @@ let idleSessionAfter: TimeInterval = 2 * 3600     // AI 会话 2 小时没动静
 let sampleInterval: TimeInterval = 10 * 60
 let GB: UInt64 = 1 << 30
 
+// 系统后台服务：用久了会越涨越大，结束后系统会自动重开一个干净的
+let userServices: Set<String> = ["fileproviderd", "exchangesyncd", "cloudd", "bird", "photoanalysisd", "mediaanalysisd",
+                                 "photolibraryd", "suggestd", "corespotlightd", "chronod", "NotificationCenter"]
+let userServiceLimit = GB / 2
+// 以 root 运行的系统服务：要靠管理员助手重启（install-helper.sh 安装，名单在助手里写死）
+let rootServices: Set<String> = ["fseventsd", "audiomxd", "coreaudiod", "mds", "mds_stores"]
+let audioServices: Set<String> = ["audiomxd", "coreaudiod"]   // 开会时不动
+let rootServiceLimit = GB
+let helperPath = "/Library/PrivilegedHelperTools/io.github.maccleaner.helper"
+let reportLimit = GB                                          // 清不掉的大户超过这个数就在明细里点名
+
 struct AppRule { let name: String; let bundleID: String; let limit: UInt64; let args: [String] }
 let appRules = [
     AppRule(name: "Chrome", bundleID: "com.google.Chrome", limit: GB * 2, args: ["--restore-last-session"]),
@@ -23,11 +34,25 @@ let appRules = [
 
 // MARK: - 进程信息
 
-struct Proc { let pid: pid_t, ppid: pid_t, uid: uid_t, start: Date, path: String, footprint: UInt64, cpu: UInt64
+struct Proc { let pid: pid_t, ppid: pid_t, uid: uid_t, start: Date, path: String; var footprint: UInt64; let cpu: UInt64, tty: Bool
     var name: String { (path as NSString).lastPathComponent }
 }
 
-func allProcs() -> [Proc] {
+/// 别的用户（root 等）的进程读不到占用，借系统的 top 补上；top 的 MEM 含被压缩的部分
+func topFootprints() -> [pid_t: UInt64] {
+    var out: [pid_t: UInt64] = [:]
+    for line in shell("/usr/bin/top", ["-l", "1", "-stats", "pid,mem"]).split(separator: "\n") {
+        let f = line.split(separator: " ")
+        guard f.count == 2, let pid = pid_t(f[0]) else { continue }
+        let m = f[1].trimmingCharacters(in: CharacterSet(charactersIn: "+-"))
+        guard let unit = m.last, let v = Double(m.dropLast()) else { continue }
+        let mul: Double = unit == "G" ? 1073741824 : unit == "M" ? 1048576 : unit == "K" ? 1024 : 1
+        out[pid] = UInt64(v * mul)
+    }
+    return out
+}
+
+func allProcs(withOthers: Bool = false) -> [Proc] {
     let n = proc_listallpids(nil, 0)
     var pids = [pid_t](repeating: 0, count: Int(n) + 64)
     let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
@@ -35,8 +60,13 @@ func allProcs() -> [Proc] {
     var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
     for pid in pids.prefix(Int(got)) where pid > 0 {
         var bsd = proc_bsdinfo()
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0,
-              proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { continue }
+        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size)) <= 0 {
+            // 别的用户的进程只给看简版信息
+            var sh = proc_bsdshortinfo()
+            guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &sh, Int32(MemoryLayout<proc_bsdshortinfo>.size)) > 0 else { continue }
+            bsd.pbi_ppid = sh.pbsi_ppid; bsd.pbi_uid = sh.pbsi_uid; bsd.e_tdev = UInt32.max
+        }
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { continue }
         var ri = rusage_info_v4()
         let ok = withUnsafeMutablePointer(to: &ri) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
@@ -44,7 +74,11 @@ func allProcs() -> [Proc] {
         out.append(Proc(pid: pid, ppid: pid_t(bsd.pbi_ppid), uid: bsd.pbi_uid,
                         start: Date(timeIntervalSince1970: TimeInterval(bsd.pbi_start_tvsec)),
                         path: String(cString: buf), footprint: ok ? ri.ri_phys_footprint : 0,
-                        cpu: ok ? ri.ri_user_time + ri.ri_system_time : 0))
+                        cpu: ok ? ri.ri_user_time + ri.ri_system_time : 0, tty: bsd.e_tdev != UInt32.max))
+    }
+    if withOthers {
+        let top = topFootprints()
+        for i in out.indices where out[i].footprint == 0 { out[i].footprint = top[out[i].pid] ?? 0 }
     }
     return out
 }
@@ -102,7 +136,8 @@ func fmt(_ b: UInt64) -> String {
 final class IdleTracker {
     private var seen: [pid_t: (cpu: UInt64, since: Date)] = [:]
     static func isSession(_ p: Proc) -> Bool {
-        p.name == "claude" && p.path.contains("/Application Support/Claude/claude-code/")
+        (p.name == "claude" && p.path.contains("/Application Support/Claude/claude-code/"))
+            || (p.name == "codex" && !p.tty && !p.path.contains("Codex.app"))   // 派发后留在后台的 Codex
     }
     func sample(_ procs: [Proc]) {
         var next: [pid_t: (UInt64, Date)] = [:]
@@ -126,8 +161,9 @@ final class Cleaner {
     let me = getpid()
 
     func run(dryRun: Bool) -> [Line] {
-        let procs = allProcs()
+        let procs = allProcs(withOthers: true)
         tracker.sample(procs)
+        var handled: Set<pid_t> = []
         let byPid = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
         var kids: [pid_t: [pid_t]] = [:]
         for p in procs { kids[p.ppid, default: []].append(p.pid) }
@@ -142,6 +178,7 @@ final class Cleaner {
         func kill(_ label: String, _ roots: [pid_t]) {
             let pids = Array(Set(roots.flatMap(tree))).filter { !protected.contains($0) && !listening.contains($0) }
             guard !pids.isEmpty else { return }
+            handled.formUnion(pids)
             let freed = pids.reduce(UInt64(0)) { $0 + (byPid[$1]?.footprint ?? 0) }
             var names: [String: Int] = [:]
             for r in roots { names[byPid[r]?.name ?? "?", default: 0] += 1 }
@@ -167,8 +204,35 @@ final class Cleaner {
         }
         kill("闲置 AI 会话", idle)
 
-        // 3. 后台占内存大的 Chrome / 飞书：退出后重开（开会时不动）
+        // 3. 涨得过大的系统后台服务：结束后系统自动重开
+        func isSystem(_ p: Proc) -> Bool { p.path.hasPrefix("/System/") || p.path.hasPrefix("/usr/") }
+        kill("系统后台服务", procs.filter {
+            $0.uid == uid && userServices.contains($0.name) && isSystem($0) && $0.footprint > userServiceLimit
+        }.map(\.pid))
+
+        // 4. root 的系统服务：交给管理员助手重启（音频服务开会时不动）
         let meeting = micInUse()
+        let bigRoot = procs.filter {
+            $0.uid != uid && rootServices.contains($0.name) && isSystem($0) && $0.footprint > rootServiceLimit
+                && !(meeting && audioServices.contains($0.name))
+        }
+        if !bigRoot.isEmpty {
+            let names = Array(Set(bigRoot.map(\.name))).sorted()
+            let size = bigRoot.reduce(UInt64(0)) { $0 + $1.footprint }
+            if !FileManager.default.isExecutableFile(atPath: helperPath) {
+                lines.append(Line(text: names.joined(separator: "、") + " 占 \(fmt(size))·需装管理员助手", freed: 0))
+            } else if dryRun {
+                lines.append(Line(text: "系统服务(管理员)：" + names.joined(separator: "、"), freed: size))
+            } else {
+                let out = shell("/usr/bin/sudo", ["-n", helperPath] + names)
+                let ok = names.filter { out.contains("ok \($0)") }
+                let freed = bigRoot.filter { ok.contains($0.name) }.reduce(UInt64(0)) { $0 + $1.footprint }
+                handled.formUnion(bigRoot.filter { ok.contains($0.name) }.map(\.pid))
+                lines.append(Line(text: ok.isEmpty ? "系统服务(管理员) 未能重启" : "系统服务(管理员)：" + ok.joined(separator: "、"), freed: freed))
+            }
+        }
+
+        // 5. 后台占内存大的 Chrome / 飞书：退出后重开（开会时不动）
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         for rule in appRules where ProcessInfo.processInfo.environment["MC_NO_APPS"] == nil {
             guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: rule.bundleID).first,
@@ -187,7 +251,14 @@ final class Cleaner {
             cfg.activates = false; cfg.arguments = rule.args
             NSWorkspace.shared.openApplication(at: url, configuration: cfg)
             lines.append(Line(text: "\(rule.name) 重启", freed: used))
+            handled.formUnion(procs.filter { $0.path.hasPrefix(prefix) }.map(\.pid))
         }
+
+        // 6. 清不掉的大户点名，不让人猜
+        let left = procs.filter { $0.footprint > reportLimit && !handled.contains($0.pid) }
+            .sorted { $0.footprint > $1.footprint }.prefix(4)
+            .map { "\($0.name) \(fmt($0.footprint))" + ($0.name == "WindowServer" ? "(注销才能放)" : "") }
+        if !left.isEmpty { lines.append(Line(text: "还占着：" + left.joined(separator: "、"), freed: 0)) }
         return lines
     }
 }
@@ -264,7 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 if CommandLine.arguments.contains("--dry-run") || CommandLine.arguments.contains("--clean") {
     let lines = Cleaner().run(dryRun: CommandLine.arguments.contains("--dry-run"))
     print("麦克风占用(会议): \(micInUse())  内存压力: \(pressureLevel())")
-    lines.forEach { print("\($0.text)  \(fmt($0.freed))") }
+    lines.forEach { print($0.text + ($0.freed > 0 ? "  " + fmt($0.freed) : "")) }
     if lines.isEmpty { print("没有可清理的") }
     exit(0)
 }

@@ -21,11 +21,25 @@
 | 类别 | 规则 | 不碰 |
 | --- | --- | --- |
 | 残留后台进程 | 父进程已退出的 `node` `python` `npx` `uv` `bun` `deno` `claude` `codex` 等 | launchd 托管的服务、在监听端口的进程、启动不足 10 分钟的进程 |
-| 闲置 AI 会话 | Claude 桌面版里 2 小时没有 CPU 活动的会话，连同其 MCP 子进程 | 正在工作的会话 |
+| 闲置 AI 会话 | Claude 桌面版里 2 小时没有 CPU 活动的会话（连同其 MCP 子进程），以及派发后留在后台、2 小时没动静的 Codex | 正在工作的会话 |
+| 系统后台服务 | `fileproviderd`（iCloud 文件）、`exchangesyncd`（邮件同步）、`cloudd`、`photoanalysisd` 等用久了会涨到几个 GB 的服务，真实占用 > 500 MB 就结束，系统会自动重开干净的 | 公司的管理和安全软件 |
+| root 系统服务（需管理员助手） | `fseventsd`、`mds`、`audiomxd`、`coreaudiod` 真实占用 > 1 GB 时重启 | 音频服务在开会时不动 |
 | Chrome | 总占用 > 2 GB 且不在前台 → 退出并带 `--restore-last-session` 重开，标签页会恢复 | 正在前台使用时；麦克风在用（开会）时 |
 | 飞书 / Lark | 总占用 > 1.2 GB 且不在前台 → 退出并重开 | 同上 |
 
+占用按「真实占用」算（含被系统压缩的部分），所以能抓到活动监视器里看着不大、实际塞满压缩区的进程。清不掉的大户会在明细里点名，例如 `WindowServer 10 GB(注销才能放)`。
+
 阈值写在 `MacCleaner.swift` 开头，按需修改。
+
+### 管理员助手（可选）
+
+`fseventsd` 这类服务以 root 运行，普通程序重启不了。装一次助手后，点清理不用再输密码：
+
+```bash
+sudo ./install-helper.sh
+```
+
+它做两件事：把 `helper.sh` 放到 `/Library/PrivilegedHelperTools/`（只有 root 能改），并在 `/etc/sudoers.d/maccleaner` 里只放行这一个程序。助手只接受写死的几个服务名，其他参数一律拒绝。卸载：`sudo ./install-helper.sh --uninstall`。
 
 ## 安装
 
