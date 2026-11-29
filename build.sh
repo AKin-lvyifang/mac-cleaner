@@ -1,13 +1,20 @@
 #!/bin/zsh
-# 编译 → 打包成 /Applications/Mac Cleaner.app → 设为开机自启并立即启动
+# 编译通用版（Apple 芯片 + Intel）→ 打包 → 安装到 /Applications 并启动
+# ./build.sh        本机安装
+# ./build.sh --dmg  另外生成 build/MacCleaner-<版本>.dmg 用于分发
 set -e
 cd "$(dirname "$0")"
-APP="/Applications/Mac Cleaner.app"
+VERSION="1.1.0"
 LABEL="io.github.maccleaner"
+STAGE="build/Mac Cleaner.app"
+APP="/Applications/Mac Cleaner.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 mkdir -p build
-swiftc -O MacCleaner.swift -o build/MacCleaner
+for arch in arm64 x86_64; do
+  swiftc -O -target $arch-apple-macos13.0 MacCleaner.swift -o build/MacCleaner-$arch
+done
+lipo -create build/MacCleaner-arm64 build/MacCleaner-x86_64 -output build/MacCleaner
 
 # 图标：icon.swift 画 1024 图 → 各尺寸 → icns
 swift icon.swift build/icon.png
@@ -18,12 +25,11 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp build/AppIcon.icns "$APP/Contents/Resources/"
-cp build/MacCleaner "$APP/Contents/MacOS/MacCleaner"
-cat > "$APP/Contents/Info.plist" <<EOF
+rm -rf "$STAGE"
+mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
+cp build/MacCleaner "$STAGE/Contents/MacOS/MacCleaner"
+cp build/AppIcon.icns helper.sh install-helper.sh "$STAGE/Contents/Resources/"
+cat > "$STAGE/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -32,14 +38,26 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleExecutable</key><string>MacCleaner</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
-EOF
-codesign --force -s - "$APP"
+PL
+codesign --force -s - "$STAGE"
 
-cat > "$PLIST" <<EOF
+if [[ "$1" == "--dmg" ]]; then
+  rm -rf build/dmg && mkdir build/dmg
+  cp -R "$STAGE" build/dmg/ && ln -s /Applications build/dmg/Applications
+  rm -f "build/MacCleaner-$VERSION.dmg"
+  hdiutil create -volname "Mac Cleaner" -srcfolder build/dmg -ov -format UDZO "build/MacCleaner-$VERSION.dmg" >/dev/null
+  echo "已生成：build/MacCleaner-$VERSION.dmg"
+fi
+
+# 本机安装并启动（开机自启由系统在登录时拉起；App 启动时也会自己登记）
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+pkill -x MacCleaner 2>/dev/null || true
+rm -rf "$APP" && cp -R "$STAGE" "$APP"
+cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -48,6 +66,6 @@ cat > "$PLIST" <<EOF
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
-EOF
+PL
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "已安装并启动：$APP"

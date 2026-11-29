@@ -7,7 +7,8 @@ HELPER="/Library/PrivilegedHelperTools/io.github.maccleaner.helper"
 RULE="/etc/sudoers.d/maccleaner"
 [ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
 if [ "$1" = "--uninstall" ]; then rm -f "$HELPER" "$RULE"; echo "已卸载管理员助手"; exit 0; fi
-WHO="${SUDO_USER:?请用 sudo 运行，不要直接登录 root}"
+WHO="${SUDO_USER:-$1}"          # 从 App 菜单安装时，用户名作为参数传进来
+[[ "$WHO" =~ '^[A-Za-z_][A-Za-z0-9._-]*$' && "$WHO" != root ]] || { echo "用户名无效"; exit 1; }
 
 # 助手放在只有 root 能改的目录，防止被替换成别的程序
 install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools

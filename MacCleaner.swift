@@ -32,6 +32,21 @@ let appRules = [
     AppRule(name: "飞书", bundleID: "com.electron.lark", limit: GB * 12 / 10, args: []),
 ]
 
+// MARK: - 白名单（设置窗口里可改；名单里的 App 和进程任何规则都不碰）
+
+enum Whitelist {
+    static let key = "whitelist"
+    static let defaults = [["name": "飞书", "match": "com.electron.lark"], ["name": "微信", "match": "com.tencent.xinWeChat"]]
+    static var items: [[String: String]] {
+        get { UserDefaults.standard.array(forKey: key) as? [[String: String]] ?? defaults }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+    static func hasProc(_ p: Proc) -> Bool { items.contains { p.name == $0["match"] || p.path.contains($0["match"] ?? "\u{0}") } }
+    static func hasApp(bundleID: String, path: String) -> Bool {
+        items.contains { $0["match"] == bundleID || (path + "/").contains($0["match"] ?? "\u{0}") }
+    }
+}
+
 // MARK: - 进程信息
 
 struct Proc { let pid: pid_t, ppid: pid_t, uid: uid_t, start: Date, path: String; var footprint: UInt64; let cpu: UInt64, tty: Bool
@@ -100,25 +115,35 @@ func listeningPIDs() -> Set<pid_t> {
     Set(shell("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-t"]).split(separator: "\n").compactMap { pid_t($0) })
 }
 
-/// 有程序正在用麦克风 = 可能在开会
+/// 有程序正在录音 = 可能在开会。按「哪个进程在用输入」判断，戴耳机听歌不算
 func micInUse() -> Bool {
-    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                          mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return false }
-    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return false }
-    for id in ids {
-        var s = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput,
-                                           mElement: kAudioObjectPropertyElementMain)
-        var ss: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(id, &s, 0, nil, &ss) == noErr, ss > 0 else { continue }
-        var r = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var running: UInt32 = 0; var rs = UInt32(MemoryLayout<UInt32>.size)
-        if AudioObjectGetPropertyData(id, &r, 0, nil, &rs, &running) == noErr, running != 0 { return true }
+    func ids(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> [AudioObjectID] {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(obj, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var out = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &out) == noErr else { return [] }
+        return out
     }
-    return false
+    func flag(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var v: UInt32 = 0; var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &v) == noErr && v != 0
+    }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    if #available(macOS 14.0, *) {
+        return ids(system, kAudioHardwarePropertyProcessObjectList).contains { flag($0, kAudioProcessPropertyIsRunningInput) }
+    }
+    // 旧系统退回按设备判断：只看纯输入设备，避免耳机放歌被当成开会
+    return ids(system, kAudioHardwarePropertyDevices).contains { dev in
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var outSize: UInt32 = 0
+        AudioObjectGetPropertyDataSize(dev, &a, 0, nil, &outSize)
+        return outSize == 0 && flag(dev, kAudioDevicePropertyDeviceIsRunningSomewhere)
+    }
 }
 
 func pressureLevel() -> Int {   // 1 正常 / 2 紧张 / 4 严重
@@ -176,6 +201,7 @@ final class Cleaner {
         while a > 1, let p = byPid[a] { protected.insert(a); a = p.ppid }
 
         func kill(_ label: String, _ roots: [pid_t]) {
+            let roots = roots.filter { byPid[$0].map(Whitelist.hasProc) != true }
             let pids = Array(Set(roots.flatMap(tree))).filter { !protected.contains($0) && !listening.contains($0) }
             guard !pids.isEmpty else { return }
             handled.formUnion(pids)
@@ -214,7 +240,7 @@ final class Cleaner {
         let meeting = micInUse()
         let bigRoot = procs.filter {
             $0.uid != uid && rootServices.contains($0.name) && isSystem($0) && $0.footprint > rootServiceLimit
-                && !(meeting && audioServices.contains($0.name))
+                && !(meeting && audioServices.contains($0.name)) && !Whitelist.hasProc($0)
         }
         if !bigRoot.isEmpty {
             let names = Array(Set(bigRoot.map(\.name))).sorted()
@@ -237,6 +263,7 @@ final class Cleaner {
         for rule in appRules where ProcessInfo.processInfo.environment["MC_NO_APPS"] == nil {
             guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: rule.bundleID).first,
                   let url = app.bundleURL else { continue }
+            if Whitelist.hasApp(bundleID: rule.bundleID, path: url.path) { continue }
             let prefix = url.path + "/"
             let used = procs.filter { $0.path.hasPrefix(prefix) }.reduce(UInt64(0)) { $0 + $1.footprint }
             if used < rule.limit { continue }
@@ -263,11 +290,90 @@ final class Cleaner {
     }
 }
 
+// MARK: - 白名单窗口
+
+final class WhitelistWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+    private var window: NSWindow?
+    private let table = NSTableView()
+
+    func show() {
+        if window == nil { build() }
+        table.reloadData()
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func build() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 340),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "白名单"; w.isReleasedWhenClosed = false; w.center()
+        let col = NSTableColumn(identifier: .init("name")); col.width = 260
+        table.addTableColumn(col); table.headerView = nil; table.rowHeight = 26
+        table.dataSource = self; table.delegate = self
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 52, width: 268, height: 272))
+        scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
+
+        let add = NSPopUpButton(frame: NSRect(x: 14, y: 14, width: 48, height: 26), pullsDown: true)
+        add.addItem(withTitle: "+"); add.menu?.delegate = self
+        let del = NSButton(title: "−", target: self, action: #selector(remove))
+        del.frame = NSRect(x: 64, y: 14, width: 36, height: 26); del.bezelStyle = .rounded
+        w.contentView?.addSubview(scroll); w.contentView?.addSubview(add); w.contentView?.addSubview(del)
+        window = w
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { Whitelist.items.count }
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let cell = NSTableCellView()
+        let label = NSTextField(labelWithString: Whitelist.items[row]["name"] ?? "")
+        label.frame = NSRect(x: 6, y: 4, width: 240, height: 18)
+        cell.addSubview(label)
+        return cell
+    }
+
+    /// 「+」展开时列出正在运行的 App，点一下就加进名单
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        while menu.items.count > 1 { menu.removeItem(at: 1) }
+        let have = Set(Whitelist.items.compactMap { $0["name"] })
+        let apps = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleURL != nil && !have.contains($0.localizedName ?? "") }
+            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+        for a in apps {
+            let it = NSMenuItem(title: a.localizedName ?? "?", action: #selector(addApp(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = ["name": a.localizedName ?? "?", "match": "/" + a.bundleURL!.lastPathComponent + "/"]
+            menu.addItem(it)
+        }
+        menu.addItem(.separator())
+        let other = NSMenuItem(title: "输入进程名…", action: #selector(addByName), keyEquivalent: ""); other.target = self
+        menu.addItem(other)
+    }
+
+    @objc private func addApp(_ sender: NSMenuItem) {
+        guard let e = sender.representedObject as? [String: String] else { return }
+        Whitelist.items = Whitelist.items + [e]; table.reloadData()
+    }
+    @objc private func addByName() {
+        let alert = NSAlert(); alert.messageText = "进程名"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        alert.accessoryView = field; alert.addButton(withTitle: "添加"); alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+        let name = alert.runModal() == .alertFirstButtonReturn ? field.stringValue.trimmingCharacters(in: .whitespaces) : ""
+        guard !name.isEmpty else { return }
+        Whitelist.items = Whitelist.items + [["name": name, "match": name]]; table.reloadData()
+    }
+    @objc private func remove() {
+        let row = table.selectedRow
+        guard row >= 0 else { return }
+        var items = Whitelist.items; items.remove(at: row); Whitelist.items = items; table.reloadData()
+    }
+}
+
 // MARK: - 菜单栏
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let cleaner = Cleaner()
+    let whitelist = WhitelistWindow()
     var busy = false
     var last: [Line] = []
     var lastTime: Date?
@@ -282,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.global(qos: .utility).async { self?.cleaner.tracker.sample(allProcs()) }
         }
         DispatchQueue.global(qos: .utility).async { self.cleaner.tracker.sample(allProcs()) }
+        if CommandLine.arguments.contains("--whitelist") { whitelist.show() }
     }
 
     func refreshIcon(_ symbol: String = "memorychip") {
@@ -322,12 +429,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.addItem(.separator())
         }
         m.addItem(withTitle: "清理", action: #selector(menuClean), keyEquivalent: "").target = self
+        m.addItem(withTitle: "白名单…", action: #selector(openWhitelist), keyEquivalent: "").target = self
+        if !FileManager.default.isExecutableFile(atPath: helperPath) {
+            m.addItem(withTitle: "安装管理员助手…", action: #selector(installHelper), keyEquivalent: "").target = self
+        }
         m.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = m
         item.button?.performClick(nil)
         item.menu = nil
     }
     @objc func menuClean() { clean() }
+    @objc func openWhitelist() { whitelist.show() }
+
+    /// 弹系统的密码框，由用户自己输密码；装的是 App 自带的 install-helper.sh
+    @objc func installHelper() {
+        guard let script = Bundle.main.path(forResource: "install-helper", ofType: "sh") else { return }
+        let source = "do shell script quoted form of \"\(script)\" & \" \" & quoted form of \"\(NSUserName())\" with administrator privileges"
+        DispatchQueue.global(qos: .userInitiated).async { _ = shell("/usr/bin/osascript", ["-e", source]) }
+    }
 }
 
 // MARK: - 入口
@@ -339,6 +458,22 @@ if CommandLine.arguments.contains("--dry-run") || CommandLine.arguments.contains
     if lines.isEmpty { print("没有可清理的") }
     exit(0)
 }
+
+// 已经有一个在跑就不再开第二个
+if let exe = Bundle.main.executablePath, allProcs().contains(where: { $0.path == exe && $0.pid != getpid() }) { exit(0) }
+
+/// 装在「应用程序」里时，自己登记开机自启（登录时由系统拉起）
+func ensureLoginItem() {
+    let exe = Bundle.main.executablePath ?? ""
+    guard exe.hasPrefix("/Applications/") || exe.hasPrefix(NSHomeDirectory() + "/Applications/") else { return }
+    let plist = NSHomeDirectory() + "/Library/LaunchAgents/io.github.maccleaner.plist"
+    let want: NSDictionary = ["Label": "io.github.maccleaner", "ProgramArguments": [exe], "RunAtLoad": true, "ProcessType": "Interactive"]
+    if let have = NSDictionary(contentsOfFile: plist), have["ProgramArguments"] as? [String] == [exe] { return }
+    try? FileManager.default.createDirectory(atPath: (plist as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    want.write(toFile: plist, atomically: true)
+}
+ensureLoginItem()
+
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

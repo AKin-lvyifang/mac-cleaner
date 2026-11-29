@@ -13,7 +13,7 @@
 ## 用法
 
 - **左键点图标**：立即清理，图标旁显示释放了多少（如 `−2.3 GB`）
-- **右键**：查看上次清理明细 / 退出
+- **右键**：查看上次清理明细 / 白名单 / 退出
 - 图标变橙 / 变红：内存压力紧张 / 严重
 
 ## 清理什么
@@ -26,6 +26,8 @@
 | root 系统服务（需管理员助手） | `fseventsd`、`mds`、`audiomxd`、`coreaudiod` 真实占用 > 1 GB 时重启 | 音频服务在开会时不动 |
 | Chrome | 总占用 > 2 GB 且不在前台 → 退出并带 `--restore-last-session` 重开，标签页会恢复 | 正在前台使用时；麦克风在用（开会）时 |
 | 飞书 / Lark | 总占用 > 1.2 GB 且不在前台 → 退出并重开 | 同上 |
+
+**白名单**：右键 →「白名单…」，名单里的 App 和进程任何规则都不碰。点「+」从正在运行的 App 里选，或输入进程名。飞书和微信默认在名单里。
 
 占用按「真实占用」算（含被系统压缩的部分），所以能抓到活动监视器里看着不大、实际塞满压缩区的进程。清不掉的大户会在明细里点名，例如 `WindowServer 10 GB(注销才能放)`。
 
@@ -43,7 +45,17 @@ sudo ./install-helper.sh
 
 ## 安装
 
-需要 macOS 13+ 和 Xcode Command Line Tools（`xcode-select --install`）。
+**下载安装包**：到 [Releases](https://github.com/AKin-lvyifang/mac-cleaner/releases/latest) 下载 `MacCleaner-x.y.z.dmg`，打开后把 Mac Cleaner 拖进「应用程序」，再从「应用程序」里打开它。Apple 芯片和 Intel 都能用，需要 macOS 13+。
+
+第一次打开时系统会拦住（这个 App 没有花钱做 Apple 的开发者认证）。到「系统设置 → 隐私与安全性」最下面点「仍要打开」，或者在终端运行：
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Mac Cleaner.app"
+```
+
+打开后它会自己登记开机自启。右键菜单里的「安装管理员助手…」会弹出系统的密码框，装好后才能重启 `fseventsd` 这类 root 服务。
+
+**从源码编译**（需要 Xcode Command Line Tools：`xcode-select --install`）：
 
 ```bash
 git clone https://github.com/AKin-lvyifang/mac-cleaner.git
@@ -51,9 +63,7 @@ cd mac-cleaner
 ./build.sh
 ```
 
-会安装到 `/Applications/Mac Cleaner.app`，并通过 LaunchAgent 设为开机自启。
-
-先看看会清理什么、不真正动手：
+`./build.sh --dmg` 会另外生成安装包。先看看会清理什么、不真正动手：
 
 ```bash
 "/Applications/Mac Cleaner.app/Contents/MacOS/MacCleaner" --dry-run
@@ -65,12 +75,13 @@ cd mac-cleaner
 launchctl bootout gui/$(id -u)/io.github.maccleaner
 rm ~/Library/LaunchAgents/io.github.maccleaner.plist
 rm -rf "/Applications/Mac Cleaner.app"
+sudo rm -f /Library/PrivilegedHelperTools/io.github.maccleaner.helper /etc/sudoers.d/maccleaner   # 装过管理员助手的话
 ```
 
 ## 注意
 
 - Chrome 重启时，网页里未提交的表单内容会丢失。
-- 「开会」通过「是否有程序在使用麦克风」判断。
+- 「开会」通过「是否有程序正在录音」判断，戴耳机听歌不算。
 - 只结束当前用户自己的进程，不需要管理员权限。
 
 ## License
