@@ -36,7 +36,7 @@ let appRules = [
 
 enum Whitelist {
     static let key = "whitelist"
-    static let defaults = [["name": "飞书", "match": "com.electron.lark"], ["name": "微信", "match": "com.tencent.xinWeChat"]]
+    static let defaults = [["name": "飞书", "match": "com.electron.lark"], ["name": "飞书（新版）", "match": "com.bytedance.macos.feishu"], ["name": "微信", "match": "com.tencent.xinWeChat"]]
     static var items: [[String: String]] {
         get { UserDefaults.standard.array(forKey: key) as? [[String: String]] ?? defaults }
         set { UserDefaults.standard.set(newValue, forKey: key) }
