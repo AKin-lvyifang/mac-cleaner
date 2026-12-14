@@ -7,7 +7,7 @@ import Darwin
 
 let GB: UInt64 = 1 << 30
 let orphanNames: Set<String> = ["node", "python", "python3", "Python", "npx", "npm", "uv", "uvx",
-                                "bun", "deno", "tsx", "claude", "codex"]
+                                "bun", "deno", "tsx"]
 func ageLimit(_ key: String, _ fallback: TimeInterval) -> TimeInterval {
     guard let value = Double(ProcessInfo.processInfo.environment[key] ?? ""), value.isFinite, value >= 0 else { return fallback }
     return value
@@ -15,6 +15,8 @@ func ageLimit(_ key: String, _ fallback: TimeInterval) -> TimeInterval {
 let orphanMinAge = ageLimit("MC_ORPHAN_MIN_AGE", 600)
 let devServerMinAge = ageLimit("MC_DEV_SERVER_MIN_AGE", 3600)
 let devServerIdleAfter: TimeInterval = 3600
+let abandonedIdleAfter: TimeInterval = 600
+let orphanIdleAfter: TimeInterval = 3600
 let idleSessionAfter: TimeInterval = 7200
 let sampleInterval: TimeInterval = 30
 let devServerCPUPerSecond = 0.1 / sampleInterval  // 每 30 秒 100 毫秒，按实际采样间隔折算
@@ -42,17 +44,27 @@ struct Target: Codable, Hashable {
     let startedAt: Int64  // Unix 微秒，保留完整的内核启动时间
 }
 
+struct DiskUsage: Equatable {
+    let read: UInt64, written: UInt64
+}
+
 struct Proc {
     let target: Target, ppid: pid_t, uid: uid_t, path: String, tty: Bool
     var footprint: UInt64
     let cpu: UInt64?
+    var disk: DiskUsage? = nil
     var pid: pid_t { target.pid }
-    var name: String { (path as NSString).lastPathComponent }
+    var name: String {
+        path.withCString { c in
+            if let slash = strrchr(c, Int32(UInt8(ascii: "/"))) { return String(cString: slash + 1) }
+            return path
+        }
+    }
     var age: TimeInterval { Date().timeIntervalSince1970 - Double(target.startedAt) / 1e6 }
     var identified: Bool { target.startedAt > 0 && !path.isEmpty }
 }
 
-func readProc(_ pid: pid_t) -> Proc? {
+func readProc(_ pid: pid_t, sampling: Bool = false) -> Proc? {
     var bsd = proc_bsdinfo()
     var start: Int64 = 0
     if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size)) == MemoryLayout<proc_bsdinfo>.size {
@@ -65,36 +77,58 @@ func readProc(_ pid: pid_t) -> Proc? {
         bsd.e_tdev = 0  // 简版读不到终端状态，按仍连着终端保护
         var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.size
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        if sysctl(&mib, 4, &info, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.size {
+        if !sampling, sysctl(&mib, 4, &info, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.size {
             start = Int64(info.kp_proc.p_starttime.tv_sec) * 1_000_000 + Int64(info.kp_proc.p_starttime.tv_usec)
         }
     }
-    var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-    let path = proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
+    let path = withUnsafeTemporaryAllocation(of: CChar.self, capacity: 4 * Int(MAXPATHLEN)) { buf in
+        proc_pidpath(pid, buf.baseAddress, UInt32(buf.count)) > 0 ? String(cString: buf.baseAddress!) : ""
+    }
     var ri = rusage_info_v4()
-    let ok = withUnsafeMutablePointer(to: &ri) {
+    let ok = (!sampling || bsd.pbi_uid == getuid()) && withUnsafeMutablePointer(to: &ri) {
         $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
     } == 0
     return Proc(target: Target(pid: pid, startedAt: start), ppid: pid_t(bsd.pbi_ppid), uid: bsd.pbi_uid,
                 path: path, tty: bsd.e_tdev != UInt32.max, footprint: ok ? ri.ri_phys_footprint : 0,
-                cpu: ok ? ri.ri_user_time + ri.ri_system_time : nil)
+                cpu: ok ? ri.ri_user_time + ri.ri_system_time : nil,
+                disk: ok ? DiskUsage(read: ri.ri_diskio_bytesread, written: ri.ri_diskio_byteswritten) : nil)
 }
 
 func shell(_ cmd: String, _ args: [String]) -> String? {
+    shell(cmd, args, timeout: 5)
+}
+
+// 同时读取输出与检查期限，避免子进程卡死或后代持着管道时阻塞整个清理队列。
+func shell(_ cmd: String, _ args: [String], timeout: TimeInterval) -> String? {
     let p = Process(), pipe = Pipe()
     p.executableURL = URL(fileURLWithPath: cmd); p.arguments = args
     p.standardOutput = pipe; p.standardError = pipe
-    guard (try? p.run()) != nil else { return nil }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    guard p.terminationReason == .exit, p.terminationStatus == 0 else { return nil }
-    return String(data: data, encoding: .utf8)
+    let fd = pipe.fileHandleForReading.fileDescriptor
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1, (try? p.run()) != nil else { return nil }
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    var buffer = [UInt8](repeating: 0, count: 16384), data = Data()
+    defer { if p.isRunning { p.terminate() } }
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        let n = read(fd, &buffer, buffer.count)
+        if n > 0 {
+            data.append(contentsOf: buffer.prefix(n))
+        } else if n == 0 && !p.isRunning {
+            guard p.terminationReason == .exit, p.terminationStatus == 0 else { return nil }
+            return String(data: data, encoding: .utf8)
+        } else if n < 0 && errno != EAGAIN && errno != EINTR {
+            return nil
+        } else {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+    return nil
 }
 
 /// 别的用户（root 等）的进程读不到占用，借系统的 top 补上；top 的 MEM 含被压缩的部分
-func topFootprints() -> [pid_t: UInt64] {
+func topFootprints() -> [pid_t: UInt64]? {
     var out: [pid_t: UInt64] = [:]
-    for line in (shell("/usr/bin/top", ["-l", "1", "-stats", "pid,mem"]) ?? "").split(separator: "\n") {
+    guard let output = shell("/usr/bin/top", ["-l", "1", "-stats", "pid,mem"]) else { return nil }
+    for line in output.split(separator: "\n") {
         let f = line.split(separator: " ")
         guard f.count == 2, let pid = pid_t(f[0]) else { continue }
         let m = f[1].trimmingCharacters(in: CharacterSet(charactersIn: "+-"))
@@ -102,16 +136,20 @@ func topFootprints() -> [pid_t: UInt64] {
         let mul: Double = unit == "G" ? 1073741824 : unit == "M" ? 1048576 : unit == "K" ? 1024 : 1
         out[pid] = UInt64(v * mul)
     }
-    return out
+    return out.isEmpty ? nil : out
 }
 
-func allProcs() -> [Proc]? {
+func processIDs() -> [pid_t]? {
     let count = proc_listallpids(nil, 0)
     guard count > 0 else { return nil }
     var ids = [pid_t](repeating: 0, count: Int(count) + 128)
     let got = proc_listallpids(&ids, Int32(ids.count * MemoryLayout<pid_t>.size))
     guard got > 0, got < ids.count else { return nil }
-    return ids.prefix(Int(got)).filter { $0 > 0 }.compactMap(readProc)
+    return ids.prefix(Int(got)).filter { $0 > 0 }
+}
+
+func allProcs() -> [Proc]? {
+    processIDs()?.compactMap { readProc($0) }
 }
 
 // 有的子进程可能未能读取，或在快照后刚启动。直接向内核核对每一级，留一格检测多出的子进程。
@@ -124,6 +162,33 @@ func completeTree(_ group: [Proc]) -> Bool {
         let count = proc_listchildpids(p.pid, &ids, size)
         return count == expected.count && Set(ids.prefix(expected.count)) == expected
     }
+}
+
+enum HelperState { case missing, outdated, ready }
+
+// 只读识别协议。绝不通过调用旧助手探测版本。
+func helperState(path: String = helperPath) -> HelperState {
+    func installed(_ file: String) -> Bool {
+        var st = stat()
+        return lstat(file, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_uid == 0 &&
+            (st.st_mode & 0o022) == 0 && FileManager.default.isExecutableFile(atPath: file)
+    }
+    guard FileManager.default.fileExists(atPath: path) else { return .missing }
+    guard installed(path), let wrapper = try? String(contentsOfFile: path, encoding: .utf8),
+          wrapper.hasPrefix("#!/bin/sh\n# maccleaner-helper-pid-v2\n"),
+          installed(path + "-pid") else { return .outdated }
+    return .ready
+}
+
+// 只供专用助手入口使用。系统音频服务可能以 _coreaudiod、_audiomxd 等系统账号运行。
+func verifiedService(_ args: [String], lookup: (pid_t) -> Proc? = { readProc($0) }) -> pid_t? {
+    guard args.count == 4, let pid = pid_t(args[0]), pid > 1, let start = Int64(args[1]), start > 0,
+          let uid = uid_t(args[2]), uid < 500, let proc = lookup(pid),
+          proc.target == Target(pid: pid, startedAt: start), proc.uid == uid, proc.path == args[3],
+          rootServices.contains(proc.name), !proc.path.contains("/../"),
+          proc.path.hasPrefix("/System/Library/") || proc.path.hasPrefix("/usr/sbin/") ||
+          proc.path.hasPrefix("/usr/libexec/") else { return nil }
+    return pid
 }
 
 enum DirectoryState { case present, missing, unknown }
@@ -145,39 +210,87 @@ func directoryState(_ pid: pid_t) -> DirectoryState {
 
 struct Checks {
     var managed = Set<pid_t>(), listening = Set<pid_t>(), connected = Set<pid_t>()
+    private var tcp = [pid_t: [Int32: String]]()
+    private static let states = ["CLOSED", "LISTEN", "SYN_SENT", "SYN_RECEIVED", "ESTABLISHED",
+                                 "CLOSE_WAIT", "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"]
 
     static func read(using run: (String, [String]) -> String? = shell) -> Checks? {
-        guard let jobs = run("/bin/launchctl", ["list"])?.split(separator: "\n"),
-              jobs.first?.split(separator: "\t") == ["PID", "Status", "Label"], jobs.count > 1,
-              let sockets = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-FpfT"]) else { return nil }
+        guard let output = run("/bin/launchctl", ["list"]), output.hasSuffix("\n"),
+              let sockets = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-FpfT"]), sockets.hasSuffix("\n") else { return nil }
+        let jobs = output.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+        guard jobs.first?.split(separator: "\t") == ["PID", "Status", "Label"], jobs.count > 1 else { return nil }
         var result = Checks()
         for row in jobs.dropFirst() {
             let fields = row.split(separator: "\t", maxSplits: 2)
             guard fields.count == 3 else { return nil }
             if fields[0] == "-" { continue }
-            guard let pid = pid_t(fields[0]) else { return nil }
+            guard let pid = pid_t(fields[0]), pid > 0 else { return nil }
             result.managed.insert(pid)
         }
-        // lsof 的机器格式按进程和文件描述符分组。截断、警告或缺失 TCP 状态都视为查询失败。
-        var pid: pid_t?, pending = false, found = false
-        for line in sockets.split(separator: "\n") {
+        // -FpfT 每个 p 至少一组 f/TST/TQR/TQS。连着出现 p、缺字段、空状态或截断行都拒绝。
+        var pid: pid_t?, fd: Int32?, queues = Set<String>()
+        func complete() -> Bool {
+            guard let id = pid else { return true }
+            guard let number = fd else { return false }
+            return result.tcp[id]?[number] != nil && queues == ["TQR=", "TQS="]
+        }
+        for line in sockets.dropLast().split(separator: "\n", omittingEmptySubsequences: false) {
             if line.hasPrefix("p") {
-                guard !pending, let id = pid_t(line.dropFirst()) else { return nil }
-                pid = id
+                guard complete(), let id = pid_t(line.dropFirst()), id > 0, result.tcp[id] == nil else { return nil }
+                pid = id; fd = nil
             } else if line.hasPrefix("f") {
-                guard !pending, pid != nil else { return nil }
-                pending = true
+                guard let id = pid, fd == nil || complete(), let number = Int32(line.dropFirst()), number >= 0,
+                      result.tcp[id]?[number] == nil else { return nil }
+                fd = number; queues.removeAll()
             } else if line.hasPrefix("TST=") {
-                guard pending, let id = pid else { return nil }
-                pending = false; found = true
-                switch line.dropFirst(4) {
+                let state = String(line.dropFirst(4))
+                guard let id = pid, let number = fd, result.tcp[id]?[number] == nil,
+                      states.contains(state) else { return nil }
+                result.tcp[id, default: [:]][number] = state
+                switch state {
                 case "LISTEN": result.listening.insert(id)
                 case "CLOSED", "TIME_WAIT": break
-                default: result.connected.insert(id)  // 包括建连、关闭中与未知状态
+                default: result.connected.insert(id)
                 }
-            } else if !line.hasPrefix("T") { return nil }
+            } else if line.hasPrefix("TQR=") || line.hasPrefix("TQS=") {
+                guard let id = pid, let number = fd, result.tcp[id]?[number] != nil,
+                      UInt64(line.dropFirst(4)) != nil, queues.insert(String(line.prefix(4))).inserted else { return nil }
+            } else { return nil }
         }
-        return found && !pending ? result : nil
+        return pid != nil && complete() ? result : nil
+    }
+
+    // lsof 可以成功退出却整条漏报。向内核确认每个候选的全部 TCP 描述符，包括确实没有 TCP 的情况。
+    private func socketStates(_ p: Proc) -> [Int32: String]? {
+        let bytes = proc_pidinfo(p.pid, PROC_PIDLISTFDS, 0, nil, 0)
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        guard bytes > 0 else { return nil }
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / stride + 16)
+        let capacity = Int32(fds.count * stride)
+        let used = proc_pidinfo(p.pid, PROC_PIDLISTFDS, 0, &fds, capacity)
+        guard used > 0, used < capacity, Int(used) % stride == 0 else { return nil }
+        var actual = [Int32: String]()
+        for fd in fds.prefix(Int(used) / stride) where fd.proc_fdtype == PROX_FDTYPE_SOCKET {
+            var socket = socket_fdinfo()
+            let size = Int32(MemoryLayout<socket_fdinfo>.size)
+            guard proc_pidfdinfo(p.pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &socket, size) == size else { return nil }
+            if socket.psi.soi_kind == SOCKINFO_TCP {
+                let index = Int(socket.psi.soi_proto.pri_tcp.tcpsi_state)
+                guard Self.states.indices.contains(index) else { return nil }
+                actual[fd.proc_fd] = Self.states[index]
+            } else if socket.psi.soi_protocol == IPPROTO_TCP &&
+                        (socket.psi.soi_family == AF_INET || socket.psi.soi_family == AF_INET6) { return nil }
+        }
+        return actual
+    }
+
+    // 平时直接读候选进程的内核计数。清理/预览时再与 lsof 做完整交叉核对。
+    mutating func checkSockets(_ p: Proc, sampling: Bool) -> Bool {
+        guard let actual = socketStates(p) else { return false }
+        if !sampling { return actual == (tcp[p.pid] ?? [:]) }
+        if actual.values.contains("LISTEN") { listening.insert(p.pid) }
+        if actual.values.contains(where: { !["CLOSED", "TIME_WAIT", "LISTEN"].contains($0) }) { connected.insert(p.pid) }
+        return true
     }
 }
 
@@ -325,39 +438,45 @@ struct Report: Encodable {
 
 struct Snapshot {
     let procs: [Proc], byPID: [pid_t: Proc], children: [pid_t: [Proc]]
-    let checks: Checks?
-    let protected: [pid_t: String]
+    var checks: Checks?
+    var protected: [pid_t: String]
     let chromePID: pid_t?, chromeFront: Bool
 
-    init(_ list: [Proc], checks: Checks?, frontmost: String? = nil) {
+    init(_ list: [Proc], checks: Checks?, frontmost: String? = nil, sampling: Bool = false) {
         procs = list
         self.checks = checks
         byPID = Dictionary(list.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        children = Dictionary(grouping: list, by: \.ppid)
+        children = Dictionary(grouping: list.filter { $0.ppid > 1 }, by: \.ppid)
         let matches = Whitelist.items.compactMap { $0["match"] }.filter { !$0.isEmpty }
-        let apps = onMain {
+        let apps: [(pid_t, String, String)] = sampling ? [] : onMain {
             NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String, String)? in
                 guard let url = app.bundleURL else { return nil }
                 return (app.processIdentifier, app.bundleIdentifier ?? "", url.path + "/")
             }
         }
         chromePID = apps.first { $0.1 == chromeID }?.0
-        let foreground = frontmost ?? onMain { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+        let foreground = sampling ? nil : (frontmost ?? onMain { NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
         chromeFront = foreground == nil || foreground == chromeID
         let whitePaths = apps.filter { matches.contains($0.1) }.map { $0.2 }
         var groups: [pid_t: String] = [:]
         let security = ["/AirWatch/", "/DLP3.0/", "/sangfor/", "/aTrust.app/", "/Microsoft Defender.app/",
                         "/Microsoft/Defender/", "/com.microsoft.wdav.", "/iDesk.app/"]
+        let custom = matches.filter { $0 != "com.electron.lark" && $0 != "com.tencent.xinWeChat" }
+        let protectWeChat = matches.contains("com.tencent.xinWeChat")
         for p in list {
-            if p.path.contains("/VibeBoss.app/") || p.path.contains("/VibeBoss (dev).app/") { groups[p.pid] = "VibeBoss" }
-            else if p.path.contains("/LarkShell/") || p.path.contains("/McpService.xpc/") { groups[p.pid] = "飞书 MCP" }
-            else if p.path.contains("/Lark.app/") || p.path.contains("/Feishu.app/") { groups[p.pid] = "飞书" }
-            else if p.name == "WindowServer" { groups[p.pid] = p.name }
-            else if p.name == "awcmd" || security.contains(where: p.path.contains) { groups[p.pid] = p.name == "awcmd" ? "公司管理服务 · awcmd" : "公司管理服务" }
-            else if matches.contains(where: { $0 == p.name || p.path.contains($0) }) ||
-                        whitePaths.contains(where: p.path.hasPrefix) ||
-                        (matches.contains("com.tencent.xinWeChat") && p.path.contains("/WeChat.app/")) {
-                groups[p.pid] = "白名单 · \(p.name)"
+            // 固定路径片段均为 ASCII。一次取出 UTF-8 路径，避免在每个进程上重复桥接和分词。
+            p.path.withCString { path in
+                func has(_ part: String) -> Bool { strstr(path, part) != nil }
+                if has("/VibeBoss.app/") || has("/VibeBoss (dev).app/") { groups[p.pid] = "VibeBoss" }
+                else if has("/LarkShell/") || has("/McpService.xpc/") { groups[p.pid] = "飞书 MCP" }
+                else if has("/Lark.app/") || has("/Feishu.app/") || has("com.electron.lark") { groups[p.pid] = "飞书" }
+                else if p.name == "WindowServer" { groups[p.pid] = p.name }
+                else if p.name == "awcmd" || security.contains(where: has) {
+                    groups[p.pid] = p.name == "awcmd" ? "公司管理服务 · awcmd" : "公司管理服务"
+                } else if custom.contains(where: { $0 == p.name || p.path.contains($0) }) ||
+                            whitePaths.contains(where: p.path.hasPrefix) || (protectWeChat && (has("/WeChat.app/") || has("com.tencent.xinWeChat"))) {
+                    groups[p.pid] = "白名单 · \(p.name)"
+                }
             }
         }
         // 独立的 XPC 宿主也从自己的路径开始保护，外部 node、Agent、MCP 继承祖先的保护。
@@ -376,6 +495,18 @@ struct Snapshot {
         protected = groups
     }
 
+    // 外壳和同级进程如果会一起退出，就必须一起接受两小时的观测。父链断开时无法判断宿主。
+    func sessionRoot(_ p: Proc) -> Proc? {
+        var current = p, visited = Set<pid_t>()
+        while current.ppid != 1 {
+            guard visited.insert(current.pid).inserted, let parent = byPID[current.ppid],
+                  parent.identified, protected[parent.pid] == nil else { return nil }
+            current = parent
+        }
+        if let parent = byPID[p.ppid], parent.name == "disclaimer" { return parent }
+        return p
+    }
+
     func tree(_ root: Proc) -> [Proc] {
         var result = [root], visited: Set<pid_t> = [root.pid], i = 0
         while i < result.count {
@@ -390,8 +521,11 @@ struct Snapshot {
 
 // 仅在引擎的串行队列上更新。进程替换、子树变化、连接、漏采或任意一次超标都从头计时。
 struct IdleTracker {
+    struct Counters {
+        let cpu: UInt64, disk: DiskUsage, parent: pid_t, path: String
+    }
     struct Sample {
-        let cpu: [Target: UInt64], at: TimeInterval, since: TimeInterval
+        let counters: [Target: Counters], at: TimeInterval, since: TimeInterval, listener: Bool
     }
     private var seen: [Target: Sample] = [:]
     private static let timebase: Double = {
@@ -399,32 +533,38 @@ struct IdleTracker {
         mach_timebase_info(&info)
         return Double(info.numer) / Double(info.denom) / 1e9
     }()
-    static func isSession(_ p: Proc) -> Bool {
-        (p.name == "claude" && p.path.contains("/Application Support/Claude/claude-code/")) ||
-        (p.name == "codex" && !p.tty && !p.path.contains("Codex.app"))
-    }
+    static func isSession(_ p: Proc) -> Bool { p.name == "claude" || p.name == "codex" }
 
     mutating func sample(_ snapshot: Snapshot, now: TimeInterval = Date.timeIntervalSinceReferenceDate) {
         guard let checks = snapshot.checks else { seen.removeAll(); return }
         var next = [Target: Sample]()
         for p in snapshot.procs where p.uid == getuid() && snapshot.protected[p.pid] == nil {
-            let server = p.ppid == 1 && orphanNames.contains(p.name) && checks.listening.contains(p.pid)
-            guard server || Self.isSession(p) else { continue }
-            let tree = snapshot.tree(p)
-            guard tree.allSatisfy({ $0.identified && $0.cpu != nil && snapshot.protected[$0.pid] == nil &&
-                !checks.connected.contains($0.pid) && !checks.managed.contains($0.pid) }) else { continue }
-            let cpu = Dictionary(uniqueKeysWithValues: tree.map { ($0.target, $0.cpu!) })
+            let session = Self.isSession(p)
+            guard session || (p.ppid == 1 && orphanNames.contains(p.name)) else { continue }
+            guard let root = session ? snapshot.sessionRoot(p) : p, next[root.target] == nil else { continue }
+            let tree = snapshot.tree(root)
+            let listener = !session && checks.listening.contains(root.pid)
+            guard tree.allSatisfy({ $0.identified && $0.uid == getuid() && !$0.tty &&
+                $0.cpu != nil && $0.disk != nil && snapshot.protected[$0.pid] == nil &&
+                !checks.connected.contains($0.pid) && !checks.managed.contains($0.pid) &&
+                ($0.pid == root.pid && !session || !checks.listening.contains($0.pid)) }),
+                completeTree(tree) else { continue }
+            let counters = Dictionary(uniqueKeysWithValues: tree.map {
+                ($0.target, Counters(cpu: $0.cpu!, disk: $0.disk!, parent: $0.ppid, path: $0.path))
+            })
             var since = now
-            if let old = seen[p.target], old.cpu.keys == cpu.keys, now >= old.at, now - old.at <= sampleInterval * 1.5 {
+            if let old = seen[root.target], old.listener == listener, old.counters.keys == counters.keys,
+               now >= old.at, now - old.at <= sampleInterval * 1.5 {
                 var delta = 0.0
-                for (id, value) in cpu {
-                    guard let prior = old.cpu[id], value >= prior else { delta = .infinity; break }
-                    delta += Double(value - prior) * Self.timebase
+                for (id, value) in counters {
+                    guard let prior = old.counters[id], value.cpu >= prior.cpu, value.disk == prior.disk,
+                          value.parent == prior.parent, value.path == prior.path else { delta = .infinity; break }
+                    delta += Double(value.cpu - prior.cpu) * Self.timebase
                 }
-                // Vite 的心跳与文件监视有少量开销。按经过时间折算，30 秒窗口限 100 ms CPU。
-                if server ? delta < max(1, now - old.at) * devServerCPUPerSecond : delta == 0 { since = old.since }
+                // Vite 心跳有少量开销。非监听任务和 AI 会话则要求 CPU 完全不涨。
+                if listener ? delta < max(1, now - old.at) * devServerCPUPerSecond : delta == 0 { since = old.since }
             }
-            next[p.target] = Sample(cpu: cpu, at: now, since: since)
+            next[root.target] = Sample(counters: counters, at: now, since: since, listener: listener)
         }
         seen = next
     }
@@ -439,17 +579,54 @@ struct IdleTracker {
 
 final class Cleaner {
     private var tracker = IdleTracker()
+    private var hosts = [Target: String]()  // 仅本次运行，PID 复用时不会继承旧归属
     private let readChecks: () -> Checks?
     init(readChecks: @escaping () -> Checks? = { Checks.read() }) { self.readChecks = readChecks }
 
-    func sample() {
-        guard let list = allProcs() else { tracker = IdleTracker(); return }
-        // 没有需要持续观察的对象时不用启动 lsof。
-        guard list.contains(where: { ($0.ppid == 1 && orphanNames.contains($0.name)) || IdleTracker.isSession($0) }) else {
-            tracker = IdleTracker(); return
+    // 菜单采样和每次重查都更新归属。即使中间宿主已退出，脱离的工具及其新后代也继续受保护。
+    private func observe(_ input: Snapshot, now: TimeInterval, sampling: Bool = false) -> Snapshot {
+        var s = input
+        for p in s.procs {
+            if let label = s.protected[p.pid], label != "当前调用链" {
+                if p.identified && (p.ppid != 1 || !label.hasPrefix("白名单")) { hosts[p.target] = label }
+            } else if let label = hosts[p.target] {
+                for member in s.tree(p) where s.protected[member.pid] == nil {
+                    s.protected[member.pid] = label
+                    hosts[member.target] = label
+                }
+            }
         }
-        let snapshot = Snapshot(list, checks: readChecks())
-        tracker.sample(snapshot)
+        if var checks = s.checks {
+            var inspected = Set<pid_t>()
+            for p in s.procs where p.uid == getuid() && s.protected[p.pid] == nil {
+                let root: Proc
+                if IdleTracker.isSession(p) {
+                    guard let owner = s.sessionRoot(p) else { continue }
+                    root = owner
+                } else if (p.ppid == 1 && orphanNames.contains(p.name)) || (!sampling && userServices.contains(p.name) && p.footprint > GB / 2) {
+                    root = p
+                } else { continue }
+                if checks.managed.contains(root.pid) && !userServices.contains(root.name) { continue }
+                let tree = s.tree(root)
+                if tree.contains(where: { s.protected[$0.pid] != nil || $0.uid != getuid() }) { continue }
+                if !tree.allSatisfy({ !inspected.insert($0.pid).inserted || checks.checkSockets($0, sampling: sampling) }) {
+                    s.checks = nil
+                    break
+                }
+            }
+            if s.checks != nil { s.checks = checks }
+        }
+        tracker.sample(s, now: now)
+        return s
+    }
+
+    func sample() {
+        guard let ids = processIDs() else { tracker = IdleTracker(); return }
+        // 仅移除内核确认已消失的 PID。读不到属性的存活进程不能丢失已有保护。
+        let live = Set(ids)
+        hosts = hosts.filter { live.contains($0.key.pid) }
+        let snapshot = Snapshot(ids.compactMap { readProc($0, sampling: true) }, checks: Checks(), sampling: true)
+        _ = observe(snapshot, now: Date.timeIntervalSinceReferenceDate, sampling: true)
     }
 
     func plan() -> Plan {
@@ -457,13 +634,13 @@ final class Cleaner {
             tracker = IdleTracker()
             return Plan(pressureLevel: pressureLevel(), items: [], warnings: ["无法读取进程，全部保护"], processes: [:])
         }
-        let top = topFootprints()
+        guard let top = topFootprints() else { return makePlan(Snapshot(list, checks: nil)) }
         for i in list.indices where list[i].footprint == 0 { list[i].footprint = top[list[i].pid] ?? 0 }
         return makePlan(Snapshot(list, checks: readChecks()))
     }
 
-    func makePlan(_ s: Snapshot, now: TimeInterval = Date.timeIntervalSinceReferenceDate) -> Plan {
-        tracker.sample(s, now: now)
+    func makePlan(_ snapshot: Snapshot, now: TimeInterval = Date.timeIntervalSinceReferenceDate) -> Plan {
+        let s = observe(snapshot, now: now)
         let checks = s.checks ?? Checks()
         var items: [Item] = [], accounted = Set<pid_t>()
 
@@ -502,13 +679,15 @@ final class Cleaner {
         if let pid = s.chromePID, let main = s.byPID[pid], s.protected[pid] == nil {
             let group = s.tree(main)
             let size = group.reduce(UInt64(0)) { $0 + $1.footprint }
-            if group.contains(where: { s.protected[$0.pid] != nil || !$0.identified || $0.uid != getuid() || $0.cpu == nil }) {
+            if !completeTree(group) {
+                add("chrome", "Chrome", [main], "incompleteTree", "Chrome 进程树不完整", bytes: size)
+            } else if group.contains(where: { s.protected[$0.pid] != nil || !$0.identified || $0.uid != getuid() || $0.cpu == nil }) {
                 add("chrome", "Chrome", [main], "protectedChild", "含受保护或身份不明的进程", bytes: size)
             } else if ProcessInfo.processInfo.environment["MC_NO_APPS"] != nil || size < chromeLimit {
                 add("chrome", "Chrome", [main], "disabledOrSmall", "已禁用 App 重启或未达阈值", bytes: size)
             } else {
-                // App 的动作目标是主进程，标签进程仅用于占用统计。
-                add("chrome", "Chrome", [main], s.chromeFront ? "foreground" : "aboveLimit",
+                // 只向主应用请求退出，但复核和退出确认要覆盖每一个已知助手。
+                add("chrome", "Chrome", group, s.chromeFront ? "foreground" : "aboveLimit",
                     s.chromeFront ? "前台使用中，需单独选择重启" : nil,
                     action: .restartApp, select: !s.chromeFront, bytes: size)
             }
@@ -536,9 +715,12 @@ final class Cleaner {
             if group.contains(where: { checks.connected.contains($0.pid) }) {
                 protect("connected", "进程树有网络连接"); continue
             }
-            // 不跨越其他服务或未知工作进程。VibeBoss 测试后端的资源采样器随宿主退出。
+            // 同名程序不代表归属。只有安装包中的采样器可被识别，保护宿主规则始终优先。
+            let trustedMonitor = "/Applications/VibeBoss.app/Contents/Resources/resource-monitor/t3-resource-monitor"
             if group.dropFirst().contains(where: {
-                checks.listening.contains($0.pid) || $0.tty || $0.name != "t3-resource-monitor"
+                checks.listening.contains($0.pid) || $0.tty || $0.path != trustedMonitor ||
+                URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path != trustedMonitor ||
+                tracker.duration(p) < (listener ? abandonedIdleAfter : orphanIdleAfter)
             }) || !completeTree(group) {
                 protect("unknownChild", "还有其他服务或未知子进程"); continue
             }
@@ -546,12 +728,13 @@ final class Cleaner {
                 protect("tooYoung", "运行时间不足"); continue
             }
             if !listener {
-                add(type, name, group, "orphanNoConnections", action: .terminate, auto: p.age > devServerMinAge)
+                add(type, name, group, "orphanNoConnections", action: .terminate,
+                    auto: p.age > devServerMinAge && tracker.duration(p) >= orphanIdleAfter)
                 continue
             }
             switch directoryState(p.pid) {
             case .missing:
-                add(type, name, group, "workspaceRemoved", action: .terminate, kind: "abandoned", auto: true)
+                add(type, name, group, "workspaceRemoved", action: .terminate, kind: "abandoned", auto: tracker.duration(p) >= abandonedIdleAfter)
             case .present where tracker.duration(p) >= devServerIdleAfter:
                 add(type, name, group, "observedIdle", action: .terminate, kind: "idle")
             case .present: protect("insufficientObservation", "观测不足，需连续闲置 1 小时")
@@ -559,14 +742,22 @@ final class Cleaner {
             }
         }
 
-        // 保留原来独立 Claude / Codex 的两小时规则，不穿透宿主和子进程的保护。
-        for p in s.procs where p.uid == getuid() && IdleTracker.isSession(p) && !accounted.contains(p.pid) &&
-            tracker.duration(p) >= idleSessionAfter {
-            let root = s.byPID[p.ppid].flatMap { $0.name == "disclaimer" ? $0 : nil } ?? p
+        // AI 会话绝不回落到普通孤儿规则。判定和执行都以同一棵树为准。
+        for p in s.procs where p.uid == getuid() && IdleTracker.isSession(p) && !accounted.contains(p.pid) {
+            let name = "\(p.name) 会话"
+            guard let root = s.sessionRoot(p) else {
+                add("aiSession", name, [p], "unknownParent", "无法确认完整宿主链"); continue
+            }
             let group = s.tree(root)
-            guard group.allSatisfy({ $0.identified && $0.uid == getuid() && !accounted.contains($0.pid) &&
-                !checks.listening.contains($0.pid) && !checks.connected.contains($0.pid) && !checks.managed.contains($0.pid) }) else { continue }
-            add("aiSession", "\(p.name) 闲置会话", group, "idleSession", action: .terminate)
+            let independent = p.name == "claude" ? p.path.contains("/Application Support/Claude/claude-code/") :
+                              !p.path.contains("Codex.app")
+            guard independent, tracker.duration(root) >= idleSessionAfter, completeTree(group),
+                  group.allSatisfy({ !accounted.contains($0.pid) && !checks.listening.contains($0.pid) &&
+                      !checks.connected.contains($0.pid) && !checks.managed.contains($0.pid) }) else {
+                add("aiSession", name, [p], "sessionProtected", "仅处理整棵进程树连续闲置 2 小时的独立后台会话")
+                continue
+            }
+            add("aiSession", name, group, "idleSession", action: .terminate)
         }
 
         for p in s.procs where !accounted.contains(p.pid) && p.identified &&
@@ -577,8 +768,10 @@ final class Cleaner {
             } else if p.uid != getuid(), rootServices.contains(p.name), p.footprint > GB {
                 if s.procs.filter({ $0.name == p.name }).count != 1 {
                     add("rootService", p.name, [p], "ambiguous", "存在多个同名进程")
-                } else if !FileManager.default.isExecutableFile(atPath: helperPath) {
+                } else if helperState() == .missing {
                     add("rootService", p.name, [p], "noHelper", "需装管理员助手")
+                } else if helperState() != .ready {
+                    add("rootService", p.name, [p], "helperOutdated", "管理员助手需要更新")
                 } else if audioServices.contains(p.name) && micInUse() {
                     add("rootService", p.name, [p], "recording", "麦克风占用或状态未知")
                 } else {
@@ -591,7 +784,7 @@ final class Cleaner {
         }
         items.sort { $0.footprintBytes == $1.footprintBytes ? $0.id < $1.id : $0.footprintBytes > $1.footprintBytes }
         return Plan(pressureLevel: pressureLevel(), items: items,
-                    warnings: s.checks == nil ? ["端口或系统托管查询失败，全部保护"] : [], processes: s.byPID)
+                    warnings: s.checks == nil ? ["进程、端口或系统托管查询失败，全部保护"] : [], processes: s.byPID)
     }
 
     func execute(_ input: Plan, selectedIDs: Set<String>, mode: Mode) -> Report {
@@ -627,12 +820,20 @@ final class Cleaner {
             switch item.action {
             case .none: return result("skipped", "受保护")
             case .restartApp:
-                let status = restartChrome(root, explicit: mode == .explicitChrome)
+                let group = item.targets.compactMap { input.processes[$0.pid] }
+                guard group.count == item.targets.count, group.allSatisfy({ matches($0.target) }) else {
+                    return result("skipped", "Chrome 进程树已变化")
+                }
+                let status = restartChrome(group, explicit: mode == .explicitChrome)
                 return result(status.0, status.1)
             case .restartService:
-                guard let name = input.processes[root.pid]?.name, rootServices.contains(name),
-                      !audioServices.contains(name) || !micInUse(), matches(root) else { return result("skipped", "系统服务状态已变") }
-                guard let out = shell("/usr/bin/sudo", ["-n", helperPath, name]), out.hasPrefix("ok ") else {
+                guard helperState() == .ready else { return result("skipped", "管理员助手需要更新") }
+                guard let proc = input.processes[root.pid], !audioServices.contains(proc.name) || !micInUse(),
+                      matches(root) else { return result("skipped", "系统服务状态已变") }
+                let args = [String(root.pid), String(root.startedAt), String(proc.uid), proc.path]
+                guard verifiedService(args) == root.pid else { return result("skipped", "系统服务身份已变") }
+                guard let out = shell("/usr/bin/sudo", ["-n", helperPath] + args), out == "ok \(root.pid)\n" else {
+                    queryFailed = true
                     return result("failed", "管理员助手未能重启服务")
                 }
                 return result("restarted", "已请求系统重启服务")
@@ -721,12 +922,26 @@ func waitBriefly() {
     else { Thread.sleep(forTimeInterval: 0.1) }
 }
 
-func restartChrome(_ target: Target, explicit: Bool) -> (String, String) {
+// 不依赖 compactMap 过滤后的列表。已知 PID 仍在，或存活进程的归属读不清时，配置保持原样。
+func chromeProcessesRemain(_ known: Set<pid_t>, bundlePath: String,
+                           ids: () -> [pid_t]? = processIDs, lookup: (pid_t) -> Proc? = { readProc($0) }) -> Bool {
+    guard let list = ids(), known.isDisjoint(with: list) else { return true }
+    for pid in list {
+        guard let p = lookup(pid) else { return true }
+        if p.uid == getuid() && (!p.identified || p.path.hasPrefix(bundlePath + "/") ||
+                                 p.name == "Google Chrome" || p.name.hasPrefix("Google Chrome Helper")) { return true }
+    }
+    return false
+}
+
+func restartChrome(_ group: [Proc], explicit: Bool) -> (String, String) {
+    guard let target = group.first?.target else { return ("skipped", "Chrome 身份未知") }
+    let known = Set(group.map(\.pid))
     guard let url = onMain({ () -> URL? in
         let instances = NSRunningApplication.runningApplications(withBundleIdentifier: chromeID)
         let foreground = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         guard instances.count == 1, let app = instances.first, app.processIdentifier == target.pid,
-              let url = app.bundleURL, readProc(target.pid)?.target == target,
+              let url = app.bundleURL, readProc(target.pid)?.target == target, completeTree(group),
               explicit || (!app.isActive && foreground != nil && foreground != chromeID),
               app.terminate() else { return nil }
         return url
@@ -741,8 +956,7 @@ func restartChrome(_ target: Target, explicit: Bool) -> (String, String) {
     }
     guard !running(), readProc(target.pid)?.target != target else { return ("failed", "Chrome 尚未完全退出") }
     func chromeStillPresent() -> Bool {
-        guard !running(), let list = allProcs() else { return true }
-        return list.contains { $0.uid == getuid() && ($0.path.hasPrefix(url.path + "/") || $0.name == "Google Chrome") }
+        running() || chromeProcessesRemain(known, bundlePath: url.path)
     }
     // 主进程消失后辅助进程可能仍在退出，等它们收尾。超时只跳过调档。
     for _ in 0..<20 {
@@ -881,11 +1095,17 @@ func chromeChoice(_ report: Report) -> Item? {
 
 func detailLines(_ report: Report, compact: Bool) -> [String] {
     var lines = report.plan.warnings
+    if helperState() == .outdated { lines.append("管理员助手需要更新") }
     for entry in report.plan.items {
         if let result = report.results.first(where: { $0.id == entry.id }) {
             lines.append("\(entry.displayName) · \(result.detail) · 原占用 \(fmt(entry.footprintBytes))")
         } else if entry.action != .none {
-            let reason = entry.skipReason ?? (entry.classification == "idle" ? "疑似闲置，仅手动清理" : "仅手动清理")
+            let reason: String
+            if let skip = entry.skipReason { reason = skip }
+            else if entry.classification == "idle" { reason = "疑似闲置，仅手动清理" }
+            else if entry.classification == "abandoned" { reason = "自动清理需连续闲置 10 分钟" }
+            else if entry.category == "orphan" { reason = "自动清理需连续闲置 1 小时" }
+            else { reason = "仅手动清理" }
             lines.append("\(entry.displayName) · 未执行 · 约 \(fmt(entry.footprintBytes)) · \(reason)")
         } else if !compact ||
                     entry.footprintBytes > GB || ["vibeBoss", "lark", "windowServer", "recording", "noHelper"].contains(entry.reasonCodes.first) {
@@ -977,8 +1197,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func makeMenu(helperInstalled: Bool = FileManager.default.isExecutableFile(atPath: helperPath)) -> NSMenu {
+    func makeMenu(helperInstalled: Bool? = nil) -> NSMenu {
         let m = NSMenu()
+        let helper = helperInstalled.map { $0 ? HelperState.ready : .missing } ?? helperState()
         if let t = lastTime, let last {
             let f = DateFormatter(); f.dateFormat = "HH:mm"
             m.addItem(withTitle: "\(f.string(from: t))  \(last.summary)", action: nil, keyEquivalent: "")
@@ -996,8 +1217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let auto = m.addItem(withTitle: "内存紧张时自动清理", action: #selector(toggleAuto), keyEquivalent: "")
         auto.target = self; auto.state = autoEnabled ? .on : .off
         m.addItem(withTitle: "白名单…", action: #selector(openWhitelist), keyEquivalent: "").target = self
-        if !helperInstalled {
-            m.addItem(withTitle: "安装管理员助手…", action: #selector(installHelper), keyEquivalent: "").target = self
+        if helper != .ready {
+            let title = helper == .outdated ? "更新管理员助手…" : "安装管理员助手…"
+            m.addItem(withTitle: title, action: #selector(installHelper), keyEquivalent: "").target = self
         }
         m.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return m
@@ -1020,7 +1242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func installHelper() {
         guard let script = Bundle.main.path(forResource: "install-helper", ofType: "sh") else { return }
         let source = "do shell script quoted form of \"\(script)\" & \" \" & quoted form of \"\(NSUserName())\" with administrator privileges"
-        DispatchQueue.global(qos: .userInitiated).async { _ = shell("/usr/bin/osascript", ["-e", source]) }
+        DispatchQueue.global(qos: .userInitiated).async { _ = shell("/usr/bin/osascript", ["-e", source], timeout: 120) }
     }
 }
 
@@ -1042,6 +1264,12 @@ func printJSON<T: Encodable>(_ value: T) {
 }
 
 let arguments = CommandLine.arguments
+#if PID_HELPER
+// 独立编译的助手只接受四个参数，不能进入 App、普通清理或命令行入口。
+guard geteuid() == 0, let pid = verifiedService(Array(arguments.dropFirst())) else { exit(1) }
+guard Darwin.kill(pid, SIGTERM) == 0 else { exit(1) }
+print("ok \(pid)")
+#else
 if arguments.contains("--dry-run") || arguments.contains("--clean") || arguments.contains("--json") {
     let cleaner = Cleaner()
     if arguments.contains("--dry-run") || !arguments.contains("--clean") {
@@ -1050,6 +1278,7 @@ if arguments.contains("--dry-run") || arguments.contains("--clean") || arguments
         else {
             print("内存压力: \(plan.pressureLevel)  仅预览，不执行")
             for warning in plan.warnings { print(warning) }
+            if helperState() == .outdated { print("管理员助手需要更新") }
             for item in plan.items { print(item.description) }
             if plan.selected(.manual).isEmpty { print("没有可清理的") }
         }
@@ -1087,3 +1316,4 @@ let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+#endif

@@ -1,10 +1,11 @@
 #!/bin/sh
-# Mac Cleaner 管理员助手（以 root 运行）
-# 只做一件事：重启下面写死的几个系统服务，系统会自动重开干净的。其他参数一律拒绝。
-for name in "$@"; do
-  case "$name" in
-    fseventsd|audiomxd|coreaudiod|mds|mds_stores)
-      /usr/bin/killall -TERM "$name" 2>/dev/null && echo "ok $name" || echo "fail $name" ;;
-    *) echo "refused $name" ;;
-  esac
-done
+# maccleaner-helper-pid-v2
+# sudo 只放行此入口。专用程序再次从内核核对 PID、启动时间、UID 和实际系统路径。
+set -eu
+[ "$#" -eq 4 ] || exit 1
+case "$1" in ''|*[!0-9]*|0|1) exit 1 ;; esac
+case "$4" in
+  /System/Library/*/fseventsd|/System/Library/*/mds|/System/Library/*/mds_stores|/usr/libexec/audiomxd|/usr/sbin/coreaudiod) ;;
+  *) exit 1 ;;
+esac
+exec /Library/PrivilegedHelperTools/io.github.maccleaner.helper-pid "$@"
