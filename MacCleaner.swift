@@ -114,7 +114,8 @@ func shell(_ cmd: String, _ args: [String], timeout: TimeInterval) -> String? {
         } else if n < 0 && errno != EAGAIN && errno != EINTR {
             return nil
         } else {
-            Thread.sleep(forTimeInterval: 0.01)
+            var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            _ = poll(&ready, 1, 10)
         }
     }
     return nil
@@ -183,9 +184,8 @@ struct Checks {
     private static let states = ["CLOSED", "LISTEN", "SYN_SENT", "SYN_RECEIVED", "ESTABLISHED",
                                  "CLOSE_WAIT", "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"]
 
-    static func read(using run: (String, [String]) -> String? = shell) -> Checks? {
-        guard let output = run("/bin/launchctl", ["list"]), output.hasSuffix("\n"),
-              let sockets = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-FpfT"]), sockets.hasSuffix("\n") else { return nil }
+    static func read(rechecking: Bool = false, using run: (String, [String]) -> String? = shell) -> Checks? {
+        guard let output = run("/bin/launchctl", ["list"]), output.hasSuffix("\n") else { return nil }
         let jobs = output.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
         guard jobs.first?.split(separator: "\t") == ["PID", "Status", "Label"], jobs.count > 1 else { return nil }
         var result = Checks()
@@ -196,6 +196,9 @@ struct Checks {
             guard let pid = pid_t(fields[0]), pid > 0 else { return nil }
             result.managed.insert(pid)
         }
+        // 执行复查时直接向内核读全部候选套接字，不再枚举全机端口。
+        if rechecking { return result }
+        guard let sockets = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-FpfT"]), sockets.hasSuffix("\n") else { return nil }
         // -FpfT 每个 p 至少一组 f/TST/TQR/TQS。连着出现 p、缺字段、空状态或截断行都拒绝。
         var pid: pid_t?, fd: Int32?, queues = Set<String>()
         func complete() -> Bool {
@@ -253,10 +256,10 @@ struct Checks {
         return actual
     }
 
-    // 平时直接读候选进程的内核计数。清理/预览时再与 lsof 做完整交叉核对。
-    mutating func checkSockets(_ p: Proc, sampling: Bool) -> Bool {
+    // 采样和发信号前直接读内核。生成清单时另与完整的 lsof 输出交叉核对。
+    mutating func checkSockets(_ p: Proc) -> Bool {
         guard let actual = socketStates(p) else { return false }
-        if !sampling { return actual == (tcp[p.pid] ?? [:]) }
+        if !tcp.isEmpty { return actual == (tcp[p.pid] ?? [:]) }
         if actual.values.contains("LISTEN") { listening.insert(p.pid) }
         if actual.values.contains(where: { !["CLOSED", "TIME_WAIT", "LISTEN"].contains($0) }) { connected.insert(p.pid) }
         return true
@@ -507,6 +510,8 @@ struct IdleTracker {
         seen = next
     }
 
+    mutating func reset(_ target: Target) { seen.removeValue(forKey: target) }
+
     func duration(_ p: Proc) -> TimeInterval {
         guard let entry = seen[p.target] else { return 0 }
         return entry.at - entry.since
@@ -518,19 +523,25 @@ struct IdleTracker {
 final class Cleaner {
     private var tracker = IdleTracker()
     private var hosts = [Target: String]()  // 仅本次运行，PID 复用时不会继承旧归属
-    private let readChecks: () -> Checks?
-    init(readChecks: @escaping () -> Checks? = { Checks.read() }) { self.readChecks = readChecks }
+    private let readChecks: (Bool) -> Checks?
+    init(readChecks: (() -> Checks?)? = nil) {
+        self.readChecks = { rechecking in
+            if let readChecks { return readChecks() }
+            return Checks.read(rechecking: rechecking)
+        }
+    }
 
     // 菜单采样和每次重查都更新归属。即使中间宿主已退出，脱离的工具及其新后代也继续受保护。
     private func observe(_ input: Snapshot, now: TimeInterval, sampling: Bool = false) -> Snapshot {
         var s = input
-        for p in s.procs {
+        // 已知归属只需 PID 和启动时间。路径可能暂时不可读，执行时仍要求完整身份。
+        for p in s.procs where p.pid > 0 && p.target.startedAt > 0 {
             if let label = s.protected[p.pid], label != "当前调用链" {
-                if p.identified && (p.ppid != 1 || !label.hasPrefix("白名单")) { hosts[p.target] = label }
+                if p.ppid != 1 || !label.hasPrefix("白名单") { hosts[p.target] = label }
             } else if let label = hosts[p.target] {
                 for member in s.tree(p) where s.protected[member.pid] == nil {
                     s.protected[member.pid] = label
-                    hosts[member.target] = label
+                    if member.target.startedAt > 0 { hosts[member.target] = label }
                 }
             }
         }
@@ -547,7 +558,7 @@ final class Cleaner {
                 if checks.managed.contains(root.pid) && !userServices.contains(root.name) { continue }
                 let tree = s.tree(root)
                 if tree.contains(where: { s.protected[$0.pid] != nil || $0.uid != getuid() }) { continue }
-                if !tree.allSatisfy({ !inspected.insert($0.pid).inserted || checks.checkSockets($0, sampling: sampling) }) {
+                if !tree.allSatisfy({ !inspected.insert($0.pid).inserted || checks.checkSockets($0) }) {
                     s.checks = nil
                     break
                 }
@@ -567,14 +578,17 @@ final class Cleaner {
         _ = observe(snapshot, now: Date.timeIntervalSinceReferenceDate, sampling: true)
     }
 
-    func plan() -> Plan {
+    func plan(rechecking: Bool = false) -> Plan {
         guard var list = allProcs() else {
             tracker = IdleTracker()
             return Plan(pressureLevel: pressureLevel(), items: [], warnings: ["无法读取进程，全部保护"], processes: [:])
         }
-        guard let top = topFootprints() else { return makePlan(Snapshot(list, checks: nil)) }
-        for i in list.indices where list[i].footprint == 0 { list[i].footprint = top[list[i].pid] ?? 0 }
-        return makePlan(Snapshot(list, checks: readChecks()))
+        // top 只补充其他用户进程的展示数字，发信号前无需再查询。
+        if !rechecking {
+            guard let top = topFootprints() else { return makePlan(Snapshot(list, checks: nil)) }
+            for i in list.indices where list[i].footprint == 0 { list[i].footprint = top[list[i].pid] ?? 0 }
+        }
+        return makePlan(Snapshot(list, checks: readChecks(rechecking)))
     }
 
     func makePlan(_ snapshot: Snapshot, now: TimeInterval = Date.timeIntervalSinceReferenceDate) -> Plan {
@@ -607,6 +621,7 @@ final class Cleaner {
             case "VibeBoss": code = "vibeBoss"; reason = "会话和工具由 VibeBoss 自行回收"
             case "飞书", "飞书 MCP": code = "lark"; reason = "飞书及其工具服务"
             case "WindowServer": code = "windowServer"; reason = "系统窗口服务"
+            case "系统托管": code = "launchd"; reason = "已确认由系统托管"
             case "当前调用链": code = "caller"; reason = "清理工具及其调用者"
             case let name where name.hasPrefix("公司管理服务"): code = "managedSoftware"; reason = "公司管理服务"
             default: code = "whitelist"; reason = "白名单"
@@ -647,20 +662,17 @@ final class Cleaner {
             if group.contains(where: { !$0.identified || $0.cpu == nil || $0.uid != getuid() || s.protected[$0.pid] != nil }) {
                 protect("protectedTree", "子树含受保护或无法识别的进程"); continue
             }
-            if group.contains(where: { checks.managed.contains($0.pid) }) {
+            // PID 1 也是系统会话的首进程。即使托管列表漏行，也不清同会话或会话不明的进程。
+            if checks.managed.contains(p.pid) {
+                hosts[p.target] = "系统托管"
                 protect("launchd", "由系统托管"); continue
             }
+            if getsid(p.pid) <= 1 { protect("systemSession", "属于系统会话或会话未知"); continue }
             if group.contains(where: { checks.connected.contains($0.pid) }) {
                 protect("connected", "进程树有网络连接"); continue
             }
-            // 同名程序不代表归属。只有安装包中的采样器可被识别，保护宿主规则始终优先。
-            let trustedMonitor = "/Applications/VibeBoss.app/Contents/Resources/resource-monitor/t3-resource-monitor"
-            if group.dropFirst().contains(where: {
-                checks.listening.contains($0.pid) || $0.tty || $0.path != trustedMonitor ||
-                URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path != trustedMonitor ||
-                tracker.duration(p) < (listener ? abandonedIdleAfter : orphanIdleAfter)
-            }) || !completeTree(group) {
-                protect("unknownChild", "还有其他服务或未知子进程"); continue
+            guard group.count == 1, completeTree(group) else {
+                protect("unknownChild", "有子进程或无法确认子进程状态"); continue
             }
             guard p.age > (listener ? devServerMinAge : orphanMinAge) else {
                 protect("tooYoung", "运行时间不足"); continue
@@ -722,9 +734,11 @@ final class Cleaner {
             }
             guard item.allowed(in: mode) else { return result("skipped", "当前模式不允许") }
             // 不信任旧清单。重新检查连接、托管、子进程、白名单、前台状态及分类。
+            var baseline = [pid_t: Proc]()
             func stillEligible() -> Bool {
                 guard !queryFailed else { return false }
-                let fresh = plan()
+                let fresh = plan(rechecking: true)
+                baseline = fresh.processes  // 本轮外部查询开始前的计数
                 if !fresh.warnings.isEmpty { queryFailed = true; return false }
                 guard let current = fresh.items.first(where: { $0.id == item.id }),
                       current.allowed(in: mode), current.action == item.action,
@@ -753,9 +767,21 @@ final class Cleaner {
                 return result(status.0, status.1)
             case .terminate:
                 let group = item.targets.compactMap { input.processes[$0.pid] }
-                guard group.count == item.targets.count, completeTree(group) else {
-                    return result("skipped", "子进程状态已变化")
+                // 所有慢查询结束后，再从内核读整棵树。活动恢复或计数缺失时，重新累计闲置时间。
+                func stillQuiet() -> Bool {
+                    guard group.count == item.targets.count, completeTree(group),
+                          group.allSatisfy({ prior in
+                              guard let start = baseline[prior.pid], let end = readProc(prior.pid) else { return false }
+                              return end.target == prior.target && end.uid == prior.uid && end.ppid == prior.ppid &&
+                                  end.path == prior.path && end.cpu != nil && end.cpu == start.cpu &&
+                                  end.disk != nil && end.disk == start.disk
+                          }) else {
+                        tracker.reset(root)
+                        return false
+                    }
+                    return true
                 }
+                guard stillQuiet() else { return result("skipped", "进程树活动或状态已变化") }
                 for target in item.targets.reversed() {
                     guard matches(target) else { return result("skipped", "进程身份已变") }
                     guard Darwin.kill(target.pid, SIGTERM) == 0 else { return result("failed", "结束请求未送达") }
@@ -768,7 +794,7 @@ final class Cleaner {
                     Thread.sleep(forTimeInterval: 0.1)
                 }
                 if waiting() && mode == .manual {
-                    guard stillEligible(), completeTree(group) else { return result("skipped", "补杀前状态已变") }
+                    guard stillEligible(), stillQuiet() else { return result("skipped", "补杀前状态已变") }
                     for target in item.targets.reversed() {
                         guard matches(target) else { return result("skipped", "补杀前身份已变") }
                         guard Darwin.kill(target.pid, SIGKILL) == 0 else { return result("failed", "进程未退出") }
