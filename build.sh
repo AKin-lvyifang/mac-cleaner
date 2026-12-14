@@ -4,7 +4,7 @@
 # ./build.sh --dmg  另外生成 build/MacCleaner-<版本>.dmg 用于分发
 set -e
 cd "$(dirname "$0")"
-VERSION="1.1.0"
+VERSION="1.2.0"
 LABEL="io.github.maccleaner"
 STAGE="build/Mac Cleaner.app"
 APP="/Applications/Mac Cleaner.app"
