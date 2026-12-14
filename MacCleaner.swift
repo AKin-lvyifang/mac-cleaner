@@ -1,6 +1,5 @@
 // Mac Cleaner — 常驻菜单栏。--dry-run [--json] 只读，--clean [--json] 手动执行。
 import AppKit
-import CoreAudio
 import Darwin
 
 // MARK: - 规则
@@ -22,9 +21,6 @@ let sampleInterval: TimeInterval = 30
 let devServerCPUPerSecond = 0.1 / sampleInterval  // 每 30 秒 100 毫秒，按实际采样间隔折算
 let userServices: Set<String> = ["fileproviderd", "exchangesyncd", "cloudd", "bird", "photoanalysisd", "mediaanalysisd",
                                  "photolibraryd", "suggestd", "corespotlightd", "chronod", "NotificationCenter"]
-let rootServices: Set<String> = ["fseventsd", "audiomxd", "coreaudiod", "mds", "mds_stores"]
-let audioServices: Set<String> = ["audiomxd", "coreaudiod"]
-let helperPath = "/Library/PrivilegedHelperTools/io.github.maccleaner.helper"
 let chromeID = "com.google.Chrome"
 let chromeLimit = 2 * GB
 
@@ -164,33 +160,6 @@ func completeTree(_ group: [Proc]) -> Bool {
     }
 }
 
-enum HelperState { case missing, outdated, ready }
-
-// 只读识别协议。绝不通过调用旧助手探测版本。
-func helperState(path: String = helperPath) -> HelperState {
-    func installed(_ file: String) -> Bool {
-        var st = stat()
-        return lstat(file, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_uid == 0 &&
-            (st.st_mode & 0o022) == 0 && FileManager.default.isExecutableFile(atPath: file)
-    }
-    guard FileManager.default.fileExists(atPath: path) else { return .missing }
-    guard installed(path), let wrapper = try? String(contentsOfFile: path, encoding: .utf8),
-          wrapper.hasPrefix("#!/bin/sh\n# maccleaner-helper-pid-v2\n"),
-          installed(path + "-pid") else { return .outdated }
-    return .ready
-}
-
-// 只供专用助手入口使用。系统音频服务可能以 _coreaudiod、_audiomxd 等系统账号运行。
-func verifiedService(_ args: [String], lookup: (pid_t) -> Proc? = { readProc($0) }) -> pid_t? {
-    guard args.count == 4, let pid = pid_t(args[0]), pid > 1, let start = Int64(args[1]), start > 0,
-          let uid = uid_t(args[2]), uid < 500, let proc = lookup(pid),
-          proc.target == Target(pid: pid, startedAt: start), proc.uid == uid, proc.path == args[3],
-          rootServices.contains(proc.name), !proc.path.contains("/../"),
-          proc.path.hasPrefix("/System/Library/") || proc.path.hasPrefix("/usr/sbin/") ||
-          proc.path.hasPrefix("/usr/libexec/") else { return nil }
-    return pid
-}
-
 enum DirectoryState { case present, missing, unknown }
 
 func directoryState(_ pid: pid_t) -> DirectoryState {
@@ -294,37 +263,6 @@ struct Checks {
     }
 }
 
-/// 有程序正在录音 = 可能在开会。按「哪个进程在用输入」判断，戴耳机听歌不算
-func micInUse() -> Bool {
-    func ids(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> [AudioObjectID]? {
-        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(obj, &addr, 0, nil, &size) == noErr, size > 0 else { return nil }
-        var out = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &out) == noErr else { return nil }
-        return out
-    }
-    func flag(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> Bool {
-        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
-        var v: UInt32 = 0; var size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &v) != noErr || v != 0
-    }
-    let system = AudioObjectID(kAudioObjectSystemObject)
-    if #available(macOS 14.0, *) {
-        return ids(system, kAudioHardwarePropertyProcessObjectList)?.contains { flag($0, kAudioProcessPropertyIsRunningInput) } ?? true
-    }
-    // 旧系统退回按设备判断：只看纯输入设备，避免耳机放歌被当成开会
-    return ids(system, kAudioHardwarePropertyDevices)?.contains { dev in
-        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput,
-                                           mElement: kAudioObjectPropertyElementMain)
-        var outSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(dev, &a, 0, nil, &outSize) == noErr else { return true }
-        return outSize == 0 && flag(dev, kAudioDevicePropertyDeviceIsRunningSomewhere)
-    } ?? true
-}
-
 func pressureLevel() -> Int {   // 1 正常 / 2 紧张 / 4 严重
     var v: Int32 = 0; var s = MemoryLayout<Int32>.size
     sysctlbyname("kern.memorystatus_vm_pressure_level", &v, &s, nil, 0)
@@ -355,7 +293,7 @@ func onMain<T>(_ work: () -> T) -> T {
 
 // MARK: - 清单与连续观测
 
-enum Action: String, Encodable { case none, terminate, restartApp, restartService }
+enum Action: String, Encodable { case none, terminate, restartApp }
 enum Mode { case manual, automatic, explicitChrome }
 
 struct Item: Encodable {
@@ -760,24 +698,11 @@ final class Cleaner {
             add("aiSession", name, group, "idleSession", action: .terminate)
         }
 
-        for p in s.procs where !accounted.contains(p.pid) && p.identified &&
+        for p in s.procs where p.uid == getuid() && !accounted.contains(p.pid) && p.identified &&
+            userServices.contains(p.name) && p.footprint > GB / 2 &&
             (p.path.hasPrefix("/System/") || p.path.hasPrefix("/usr/")) {
-            if p.uid == getuid(), userServices.contains(p.name), p.footprint > GB / 2 {
-                guard s.children[p.pid] == nil, !checks.listening.contains(p.pid) else { continue }
-                add("userService", p.name, [p], "largeUserService", action: .terminate)
-            } else if p.uid != getuid(), rootServices.contains(p.name), p.footprint > GB {
-                if s.procs.filter({ $0.name == p.name }).count != 1 {
-                    add("rootService", p.name, [p], "ambiguous", "存在多个同名进程")
-                } else if helperState() == .missing {
-                    add("rootService", p.name, [p], "noHelper", "需装管理员助手")
-                } else if helperState() != .ready {
-                    add("rootService", p.name, [p], "helperOutdated", "管理员助手需要更新")
-                } else if audioServices.contains(p.name) && micInUse() {
-                    add("rootService", p.name, [p], "recording", "麦克风占用或状态未知")
-                } else {
-                    add("rootService", p.name, [p], "largeRootService", action: .restartService)
-                }
-            }
+            guard s.children[p.pid] == nil, !checks.listening.contains(p.pid) else { continue }
+            add("userService", p.name, [p], "largeUserService", action: .terminate)
         }
         for p in s.procs where p.footprint > GB && !accounted.contains(p.pid) {
             add("other", p.name.isEmpty ? "未知进程" : p.name, [p], "noRule", "不在清理范围")
@@ -826,17 +751,6 @@ final class Cleaner {
                 }
                 let status = restartChrome(group, explicit: mode == .explicitChrome)
                 return result(status.0, status.1)
-            case .restartService:
-                guard helperState() == .ready else { return result("skipped", "管理员助手需要更新") }
-                guard let proc = input.processes[root.pid], !audioServices.contains(proc.name) || !micInUse(),
-                      matches(root) else { return result("skipped", "系统服务状态已变") }
-                let args = [String(root.pid), String(root.startedAt), String(proc.uid), proc.path]
-                guard verifiedService(args) == root.pid else { return result("skipped", "系统服务身份已变") }
-                guard let out = shell("/usr/bin/sudo", ["-n", helperPath] + args), out == "ok \(root.pid)\n" else {
-                    queryFailed = true
-                    return result("failed", "管理员助手未能重启服务")
-                }
-                return result("restarted", "已请求系统重启服务")
             case .terminate:
                 let group = item.targets.compactMap { input.processes[$0.pid] }
                 guard group.count == item.targets.count, completeTree(group) else {
@@ -1095,7 +1009,6 @@ func chromeChoice(_ report: Report) -> Item? {
 
 func detailLines(_ report: Report, compact: Bool) -> [String] {
     var lines = report.plan.warnings
-    if helperState() == .outdated { lines.append("管理员助手需要更新") }
     for entry in report.plan.items {
         if let result = report.results.first(where: { $0.id == entry.id }) {
             lines.append("\(entry.displayName) · \(result.detail) · 原占用 \(fmt(entry.footprintBytes))")
@@ -1108,7 +1021,7 @@ func detailLines(_ report: Report, compact: Bool) -> [String] {
             else { reason = "仅手动清理" }
             lines.append("\(entry.displayName) · 未执行 · 约 \(fmt(entry.footprintBytes)) · \(reason)")
         } else if !compact ||
-                    entry.footprintBytes > GB || ["vibeBoss", "lark", "windowServer", "recording", "noHelper"].contains(entry.reasonCodes.first) {
+                    entry.footprintBytes > GB || ["vibeBoss", "lark", "windowServer"].contains(entry.reasonCodes.first) {
             lines.append(entry.description)
         }
     }
@@ -1197,9 +1110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func makeMenu(helperInstalled: Bool? = nil) -> NSMenu {
+    func makeMenu() -> NSMenu {
         let m = NSMenu()
-        let helper = helperInstalled.map { $0 ? HelperState.ready : .missing } ?? helperState()
         if let t = lastTime, let last {
             let f = DateFormatter(); f.dateFormat = "HH:mm"
             m.addItem(withTitle: "\(f.string(from: t))  \(last.summary)", action: nil, keyEquivalent: "")
@@ -1217,10 +1129,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let auto = m.addItem(withTitle: "内存紧张时自动清理", action: #selector(toggleAuto), keyEquivalent: "")
         auto.target = self; auto.state = autoEnabled ? .on : .off
         m.addItem(withTitle: "白名单…", action: #selector(openWhitelist), keyEquivalent: "").target = self
-        if helper != .ready {
-            let title = helper == .outdated ? "更新管理员助手…" : "安装管理员助手…"
-            m.addItem(withTitle: title, action: #selector(installHelper), keyEquivalent: "").target = self
-        }
         m.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return m
     }
@@ -1237,15 +1145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = gate.observe(1, at: Date.timeIntervalSinceReferenceDate, enabled: false)
     }
     @objc func openWhitelist() { whitelist.show() }
-
-    /// 弹系统的密码框，由用户自己输密码；装的是 App 自带的 install-helper.sh
-    @objc func installHelper() {
-        guard let script = Bundle.main.path(forResource: "install-helper", ofType: "sh") else { return }
-        let source = "do shell script quoted form of \"\(script)\" & \" \" & quoted form of \"\(NSUserName())\" with administrator privileges"
-        DispatchQueue.global(qos: .userInitiated).async { _ = shell("/usr/bin/osascript", ["-e", source], timeout: 120) }
-    }
 }
-
 
 // MARK: - 入口
 
@@ -1264,12 +1164,6 @@ func printJSON<T: Encodable>(_ value: T) {
 }
 
 let arguments = CommandLine.arguments
-#if PID_HELPER
-// 独立编译的助手只接受四个参数，不能进入 App、普通清理或命令行入口。
-guard geteuid() == 0, let pid = verifiedService(Array(arguments.dropFirst())) else { exit(1) }
-guard Darwin.kill(pid, SIGTERM) == 0 else { exit(1) }
-print("ok \(pid)")
-#else
 if arguments.contains("--dry-run") || arguments.contains("--clean") || arguments.contains("--json") {
     let cleaner = Cleaner()
     if arguments.contains("--dry-run") || !arguments.contains("--clean") {
@@ -1278,7 +1172,6 @@ if arguments.contains("--dry-run") || arguments.contains("--clean") || arguments
         else {
             print("内存压力: \(plan.pressureLevel)  仅预览，不执行")
             for warning in plan.warnings { print(warning) }
-            if helperState() == .outdated { print("管理员助手需要更新") }
             for item in plan.items { print(item.description) }
             if plan.selected(.manual).isEmpty { print("没有可清理的") }
         }
@@ -1316,4 +1209,3 @@ let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
-#endif

@@ -13,12 +13,8 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 mkdir -p build
 for arch in arm64 x86_64; do
   swiftc -O -target $arch-apple-macos13.0 MacCleaner.swift -o build/MacCleaner-$arch
-  swiftc -O -D PID_HELPER -target $arch-apple-macos13.0 MacCleaner.swift -o build/MacCleanerHelper-$arch
 done
 lipo -create build/MacCleaner-arm64 build/MacCleaner-x86_64 -output build/MacCleaner
-
-lipo -create build/MacCleanerHelper-arm64 build/MacCleanerHelper-x86_64 -output build/MacCleanerHelper
-codesign --force -s - build/MacCleanerHelper
 
 # 图标：icon.swift 画 1024 图 → 各尺寸 → icns
 swift icon.swift build/icon.png
@@ -32,7 +28,7 @@ iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp build/MacCleaner "$STAGE/Contents/MacOS/MacCleaner"
-cp build/AppIcon.icns build/MacCleanerHelper helper.sh install-helper.sh "$STAGE/Contents/Resources/"
+cp build/AppIcon.icns "$STAGE/Contents/Resources/"
 cat > "$STAGE/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
