@@ -52,7 +52,7 @@ extension AppDelegate: PanelHost {
 final class PanelController: NSObject, NSPopoverDelegate {
     private unowned let host: PanelHost
     private(set) var popover: NSPopover?
-    private weak var model: PanelModel?
+    private(set) weak var model: PanelModel?
     weak var lastContent: NSViewController?
     weak var lastPopover: NSPopover?
 
@@ -92,6 +92,8 @@ final class PanelController: NSObject, NSPopoverDelegate {
         closed.contentViewController = nil
         closed.delegate = nil
         if closed === popover { popover = nil }
+        // 视图拆掉后把空出来的堆内存还给系统，常驻占用才能回落。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { malloc_zone_pressure_relief(nil, 0) }
         // 已经看过的结果不再保留；自动清完的 4 秒提示期间除外。
         if let delegate = host as? AppDelegate, delegate.clearHint == nil { delegate.dismissTask() }
     }
