@@ -15,10 +15,18 @@ final class CleaningTask {
 
     init(automatic: Bool) { self.automatic = automatic }
 
+    /// 开始时按 ID 记下显示名和图标，清理中和结果页都用这份，不再按已结束的进程重新推断。
+    private(set) var labels: [String: (name: String, icon: IconArt)] = [:]
+
     func planned(_ plan: Plan, _ ids: Set<String>) {
         self.plan = plan
-        order = plan.items.filter { ids.contains($0.id) }.map(\.id)
+        let chosen = plan.items.filter { ids.contains($0.id) }
+        order = chosen.map(\.id)
+        for item in chosen { labels[item.id] = (Classifier.displayName(item, plan: plan), Classifier.icon(item, plan: plan)) }
     }
+
+    /// 锁冲突等情况下本次根本没有开始，没有逐项结果。
+    var didNotStart: Bool { report?.didNotStart == true }
 
     func apply(_ event: CleaningProgress) {
         switch event {
@@ -116,35 +124,31 @@ enum Copy {
                                           detail: "还没看到它连续闲置满 1 小时，先保留，避免打断正在用的预览。"),
         "whitelist": Reason(summary: "白名单", detail: "你选择了始终保留它。移出白名单后，仍会检查它是否能安全结束。"),
         // 定稿 4：删掉「这个预览服务也已闲置」
-        "workspaceRemoved": Reason(summary: "原工作目录已删除", detail: "原来的项目目录已删除。可以结束它，不会删除项目文件。"),
+        "workspaceRemoved": Reason(summary: "原工作目录已删除", detail: "这个服务原来使用的文件夹已不存在。结束会关闭服务，项目文件会保留。"),
         "idle": Reason(summary: "已闲置 1 小时以上",
                        detail: "它已经连续闲置至少 1 小时。结束会关闭本地预览，项目文件会保留，需要时可以重新启动。"),
         "chrome": Reason(summary: "内存节省已开到最大",
                          detail: "Chrome 会自动减少闲置标签页的内存占用，清理时会保留所有浏览器窗口。"),
         // 补充：可执行项
-        "orphanNoConnections": Reason(summary: "启动它的程序已经关闭",
-                                      detail: "启动它的终端或程序已经关闭，它独自留在后台，也没有联网。结束后不影响项目文件，需要时可以重新运行。"),
-        "idleSession": Reason(summary: "后台会话已闲置 2 小时以上",
-                              detail: "这个独立的 AI 后台会话已经连续 2 小时没有任何活动。结束只关闭这个会话，不会删除项目文件。"),
-        "largeUserService": Reason(summary: "后台服务占用偏高",
-                                   detail: "这是照片分析、文件同步这类系统后台服务，占用超过 512 MB。结束后系统会在需要时自动重新启动它。"),
+        "orphanNoConnections": Reason(summary: "启动它的程序已关闭", detail: "启动它的程序已关闭，暂时没看到网络连接。结束会停止这项后台任务。"),
+        "idleSession": Reason(summary: "AI 会话已闲置 2 小时以上", detail: "这个 AI 会话已闲置至少 2 小时。结束也会停止和它一起运行的后台任务。"),
+        "largeUserService": Reason(summary: "后台服务占用偏高", detail: "这是照片分析、文件同步这类系统后台服务，占用超过 512 MB。结束可能暂时中断同步或照片处理，系统可能稍后重新启动它。"),
         // 补充：保护项
-        "launchd": Reason(summary: "由系统托管", detail: "它由 macOS 负责启动和管理，结束后会被系统重新拉起，不用清理。"),
-        "rootService": Reason(summary: "系统服务", detail: "它以系统身份运行，结束可能影响电脑稳定，这里只展示占用。"),
+        "launchd": Reason(summary: "由系统管理", detail: "由系统管理，留给系统处理。"),
+        "rootService": Reason(summary: "系统服务", detail: "它由系统运行，清理时会保留。"),
         "caller": Reason(summary: "清理工具本身", detail: "这是 Mac Cleaner 自己和启动它的程序，清理时会保留。"),
         "queryFailed": Reason(summary: "暂时读不到状态", detail: "这次没能完整读取它的状态，为了安全先保留。"),
         "parentAlive": Reason(summary: "启动它的程序还在运行", detail: "它还归启动它的程序管理，可能正在被使用，先保留。"),
-        "terminal": Reason(summary: "还连着终端窗口", detail: "它还在终端窗口里运行，可能正在被使用，先保留。"),
-        "protectedTree": Reason(summary: "带着受保护的子进程", detail: "它下面有受保护或认不出的进程，一起结束可能影响别的程序，先保留。"),
-        "systemSession": Reason(summary: "属于系统会话", detail: "它属于系统会话或归属不明，结束可能影响系统，先保留。"),
-        "connected": Reason(summary: "正在联网", detail: "它或它的子进程还有网络连接，可能正在被使用，先保留。"),
-        "unknownChild": Reason(summary: "带着子进程", detail: "它带着子进程，或者没法确认子进程的状态，先保留，避免误伤。"),
+        "terminal": Reason(summary: "可能还连着终端", detail: "它可能还在终端窗口里运行，先保留。"),
+        "protectedTree": Reason(summary: "关联的程序需要保留", detail: "和它关联的程序需要保留，一起结束可能影响别的程序，先保留。"),
+        "systemSession": Reason(summary: "可能由系统管理", detail: "它可能由系统管理，先保留。"),
+        "connected": Reason(summary: "仍有连接", detail: "它或和它关联的程序仍有连接，可能正在被使用，先保留。"),
+        "unknownChild": Reason(summary: "可能还有其他程序依赖它", detail: "可能还有其他程序依赖它，先保留，避免误伤。"),
         "tooYoung": Reason(summary: "刚启动不久", detail: "它运行的时间还不长，可能正在被使用，先保留。"),
-        "unknownDirectory": Reason(summary: "项目目录状态不明", detail: "没法确认它的项目目录还在不在，先保留。"),
+        "unknownDirectory": Reason(summary: "工作文件夹状态不明", detail: "没法确认它使用的工作文件夹还在不在，先保留。"),
         "unknownParent": Reason(summary: "认不出是谁启动的", detail: "没法确认是哪个程序启动了它，先保留。"),
-        "sessionProtected": Reason(summary: "可能还在使用",
-                                   detail: "只结束连续闲置 2 小时、不归任何窗口管的独立后台会话，它还不满足，先保留。"),
-        "noRule": Reason(summary: "不在清理范围", detail: "Mac Cleaner 只清理开发服务和后台残留，这个应用要不要退出由你决定。"),
+        "sessionProtected": Reason(summary: "可能还在使用", detail: "还不能确认这个 AI 会话已经独立运行并闲置满 2 小时，先保留。"),
+        "noRule": Reason(summary: "不在清理范围", detail: "这个应用不在清理范围内，由你决定是否退出。"),
     ]
 
     /// model.js 的 explanation：白名单优先，其次 Chrome，再按闲置分类（observedIdle → idle），最后按原因码；找不到回退 skipReason。
@@ -162,7 +166,7 @@ enum Copy {
         let keep = "Mac Cleaner 不会结束或重启 Chrome，清理时会保留所有浏览器窗口。"
         switch saving {
         case .maximum: return reasons["chrome"]!
-        case .disabled: return Reason(summary: "内存节省未开启，可在 Chrome 设置里打开", detail: keep)
+        case .disabled: return Reason(summary: "内存节省未开启", detail: "可在 Chrome 设置里打开内存节省。" + keep)
         case .waitingForExit: return Reason(summary: "退出 Chrome 后检查内存节省", detail: keep)
         case .unknown: return Reason(summary: "", detail: keep)
         }
@@ -279,6 +283,21 @@ enum Classifier {
 
     static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
 
+    /// 同名服务的区分信息：当前用户进程的工作文件夹，只取最后一级名称。
+    /// 只在展开时读一次内核记录，身份对不上或读不到就不显示，不让引擎多查。
+    static func folder(_ item: Item, plan: Plan) -> String? {
+        guard ["devServer", "orphan", "aiSession"].contains(item.category) || item.serviceKind != nil,
+              let root = item.targets.first, let prior = plan.processes[root.pid], prior.target == root,
+              prior.uid == getuid(), readProc(root.pid)?.target == root else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(root.pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let bytes = withUnsafeBytes(of: &info.pvi_cdir.vip_path) { Array($0.prefix { $0 != 0 }) }
+        guard let path = String(bytes: bytes, encoding: .utf8), path.hasPrefix("/"), path != "/" else { return nil }
+        let last = (path as NSString).lastPathComponent
+        return last.isEmpty ? nil : last
+    }
+
 }
 
 // MARK: - 面板状态（只活在面板打开期间）
@@ -302,6 +321,8 @@ final class PanelModel: ObservableObject {
     @Published private(set) var revision = 0
     private(set) var candidates: [Row] = [], protectedGroups: [RowGroup] = [], system: [Row] = []
     private var whitelistChanged = false
+    /// 这次打开面板后见过的可清理项；nil 表示还没拿到第一份清单。
+    private var seenCandidates: Set<String>?
     private var shownTask: ObjectIdentifier?
     private var icons: [String: NSImage] = [:]
 
@@ -351,8 +372,15 @@ final class PanelModel: ObservableObject {
         protectedGroups = groups.map(RowGroup.init).sorted {
             pinned($0.rows) != pinned($1.rows) ? pinned($0.rows) : $0.footprint > $1.footprint
         }
+        // 勾选规则：本次打开面板的第一份清单用引擎的默认选择；之后每次重读，
+        // 仍在清单里的项保持用户上次的选择，新冒出来的项默认不勾，让用户自己决定。
         let executable = Set(candidates.map(\.id))
-        selected = plan.selected(.manual).intersection(executable)
+        if seenCandidates == nil {
+            selected = plan.selected(.manual).intersection(executable)
+        } else {
+            selected = selected.intersection(executable)
+        }
+        seenCandidates = (seenCandidates ?? []).union(executable)
         revision += 1
     }
 
@@ -368,13 +396,16 @@ final class PanelModel: ObservableObject {
 
     var protectedCount: Int { protectedGroups.reduce(0) { $0 + $1.rows.count } }
     var chosen: Int { selected.count }
-    var canClean: Bool { chosen > 0 && plan?.warnings.isEmpty == true }
+    /// 重读清单期间不能用旧清单、旧选择提交，勾选也一起锁住。
+    var canClean: Bool { !loading && chosen > 0 && plan?.warnings.isEmpty == true }
 
     func toggle(_ id: String) {
+        guard !loading else { return }
         if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
     }
 
     func toggleAll() {
+        guard !loading else { return }
         selected = selected.count == candidates.count ? [] : Set(candidates.map(\.id))
     }
 
@@ -392,6 +423,14 @@ final class PanelModel: ObservableObject {
         shownTask = nil
         expanded = []
         load()
+        revision += 1
+    }
+
+    /// 本次没能开始（锁冲突）：回到预览，清单和勾选保持原样。
+    func returnToPreview() {
+        host.dismissTask()
+        shownTask = nil
+        if plan == nil { load() }
         revision += 1
     }
 
@@ -429,8 +468,24 @@ final class PanelModel: ObservableObject {
         whitelistChanged = true
     }
 
-    func inWhitelist(_ name: String) -> Bool {
-        whitelist.contains { Whitelist.matches(name, name: $0["name"] ?? "") }
+    /// 和引擎同一套匹配：忽略大小写，比对条目的名称和匹配串；已有 node 条目也覆盖 Vite（Vite 跑在 node 上）。
+    func inWhitelist(_ input: String) -> Bool {
+        whitelist.contains { entry in
+            let name = entry["name"] ?? "", match = entry["match"] ?? ""
+            return Whitelist.matches(input, name: name) || Whitelist.matches(input, name: match) ||
+                (ServiceKind(name: input) == .vite && (ServiceKind(name: name) == .node || ServiceKind(name: match) == .node))
+        }
+    }
+
+    /// 输入框提交：先按正在运行的应用名匹配，否则按输入的进程名或服务种类名添加。
+    func submitQuery() {
+        let input = query.trimmingCharacters(in: .whitespaces)
+        guard !input.isEmpty, !inWhitelist(input) else { return }
+        if let app = runningChoices().first(where: { Whitelist.matches(input, name: $0.name) }) {
+            addToWhitelist(["name": app.name, "match": app.match])
+        } else {
+            addToWhitelist(["name": input, "match": input])
+        }
     }
 
     func back() {
@@ -883,7 +938,9 @@ struct Candidates: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SectionHeading(symbol: "checkmark.circle", tint: Tone.good, title: "可清理", count: model.candidates.count) {
-                if model.candidates.count > 1 {
+                if model.loading {
+                    ProgressView().controlSize(.small).scaleEffect(0.7).frame(height: 16)   // 重读清单中，勾选和提交暂停
+                } else if model.candidates.count > 1 {
                     Button(model.chosen == model.candidates.count ? "取消全选" : "全选") {
                         withAnimation(springy) { model.toggleAll() }
                     }
@@ -938,6 +995,8 @@ struct ActionRow: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(model.loading)
+                    .opacity(model.loading ? 0.55 : 1)
                     .accessibilityLabel(row.name)
                     Button { withAnimation(springy) { model.toggleExpanded(row.id) } } label: {
                         Chevron(open: open).frame(width: 25).frame(maxHeight: .infinity).contentShape(Rectangle())
@@ -947,10 +1006,15 @@ struct ActionRow: View {
                 }
             }
             if open {
-                Text(row.reason.detail).font(.system(size: 11.5)).foregroundColor(Tone.sub).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(EdgeInsets(top: 4, leading: 12, bottom: 8, trailing: 8))
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.reason.detail).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                    if let plan = model.plan, let folder = Classifier.folder(row.item, plan: plan) {
+                        Text("工作文件夹：" + folder).foregroundColor(Tone.muted).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .font(.system(size: 11.5)).foregroundColor(Tone.sub)
+                .padding(EdgeInsets(top: 4, leading: 12, bottom: 8, trailing: 8))
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .clipped()
@@ -1000,7 +1064,8 @@ struct ProtectedRow: View {
                     if multi {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { index, each in
                             HStack {
-                                Text("\(row.name) \(index + 1)")
+                                Text(model.plan.flatMap { Classifier.folder(each.item, plan: $0) }.map { "\(row.name) · \($0)" }
+                                     ?? "\(row.name) \(index + 1)").lineLimit(1).truncationMode(.middle)
                                 Spacer()
                                 Usage(value: each.item.footprintBytes, total: total, bar: false)
                             }
@@ -1140,6 +1205,27 @@ struct ResultsPage: View {
     let maxHeight: CGFloat
 
     var body: some View {
+        if task.didNotStart { notStarted } else { progress }
+    }
+
+    /// 锁冲突等情况：没有逐项结果，不列任何「等待中」的行，给一个回到清单的出口。
+    var notStarted: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle").font(.system(size: 22, weight: .regular)).foregroundColor(Tone.warn)
+                Text(task.report?.plan.warnings.first ?? "这次未能开始清理，请稍后重试")
+                    .font(.system(size: 13, weight: .medium)).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 26)
+            .padding(.horizontal, pad)
+            PrimaryButton(title: "返回清单") { model.returnToPreview() }
+                .padding(.horizontal, pad).padding(.top, 5).padding(.bottom, 15)
+        }
+    }
+
+    @ViewBuilder var progress: some View {
         let order = task.order
         let done = order.filter { task.outcomes[$0] != nil }.count
         let items = Dictionary((task.plan?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -1194,7 +1280,7 @@ struct ResultsPage: View {
                     }
                     ForEach(order, id: \.self) { id in
                         if let item = items[id], let plan = task.plan {
-                            OutcomeRow(model: model, item: item, plan: plan, outcome: task.outcomes[id],
+                            OutcomeRow(model: model, item: item, plan: plan, label: task.labels[id], outcome: task.outcomes[id],
                                        current: task.current == id, total: total)
                         }
                     }
@@ -1235,6 +1321,7 @@ struct OutcomeRow: View {
     @ObservedObject var model: PanelModel
     let item: Item
     let plan: Plan
+    let label: (name: String, icon: IconArt)?
     let outcome: Outcome?
     let current: Bool
     let total: UInt64
@@ -1250,11 +1337,11 @@ struct OutcomeRow: View {
             default: return ("等待中", "clock", Tone.muted)
             }
         }()
-        let art = Classifier.icon(item, plan: plan)
+        let art = label?.icon ?? Classifier.icon(item, plan: plan)
         HStack(spacing: 7) {
             RowIcon(art: art, image: model.image(art))
             VStack(alignment: .leading, spacing: 1) {
-                Text(Classifier.displayName(item, plan: plan)).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Text(label?.name ?? Classifier.displayName(item, plan: plan)).font(.system(size: 13, weight: .medium)).lineLimit(1)
                 Usage(value: item.footprintBytes, total: total, bar: false)
                 if let detail = outcome?.detail, detail != text {
                     Text(detail).font(.system(size: 11.5)).foregroundColor(Tone.warn).lineLimit(2)
@@ -1368,13 +1455,13 @@ struct WhitelistPage: View {
                     Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundColor(Tone.muted)
                     TextField("查找应用或输入进程名", text: $model.query)
                         .textFieldStyle(.plain).font(.system(size: 13)).focused($focused)
-                        .onSubmit { submit(input, exact: exact) }
+                        .onSubmit { model.submitQuery() }
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 32)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(focused ? Tone.highlight : Tone.card))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Tone.line, lineWidth: 1))
-                PrimaryButton(title: "添加", enabled: !input.isEmpty && !exists, small: true) { submit(input, exact: exact) }
+                PrimaryButton(title: "添加", enabled: !input.isEmpty && !exists, small: true) { model.submitQuery() }
             }
             .padding(EdgeInsets(top: 15, leading: pad, bottom: 12, trailing: pad))
             if !input.isEmpty && exact == nil && !exists {
@@ -1427,8 +1514,4 @@ struct WhitelistPage: View {
         .onAppear { DispatchQueue.main.async { focused = true } }
     }
 
-    func submit(_ input: String, exact: (name: String, match: String, app: NSRunningApplication)?) {
-        guard !input.isEmpty, !model.inWhitelist(input) else { return }
-        model.addToWhitelist(exact.map { ["name": $0.name, "match": $0.match] } ?? ["name": input, "match": input])
-    }
 }
