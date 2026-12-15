@@ -23,7 +23,65 @@ let userServices: Set<String> = ["fileproviderd", "exchangesyncd", "cloudd", "bi
                                  "photolibraryd", "suggestd", "corespotlightd", "chronod", "NotificationCenter"]
 let chromeID = "com.google.Chrome"
 
+enum ServiceKind: String, Encodable {
+    case node, vite, python
+
+    var displayName: String {
+        switch self {
+        case .node: return "node"
+        case .vite: return "Vite"
+        case .python: return "Python"
+        }
+    }
+
+    init?(name: String) {
+        switch name.lowercased() {
+        case "node", "npx", "npm", "tsx": self = .node
+        case "python", "python3", "uv", "uvx": self = .python
+        case "vite": self = .vite
+        default: return nil
+        }
+    }
+
+    // 只检查当前用户的 node 启动参数，跳过可执行文件名。不保存或输出参数和环境。
+    static func identify(_ p: Proc) -> ServiceKind? {
+        guard let kind = ServiceKind(name: p.name) else { return nil }
+        guard kind == .node else { return kind }
+        guard let vite = runsVite(p.pid) else { return nil }
+        return vite ? .vite : .node
+    }
+
+    private static func runsVite(_ pid: pid_t) -> Bool? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return nil }
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        var index = 4
+        while index < size && buffer[index] != 0 { index += 1 }   // 可执行路径
+        while index < size && buffer[index] == 0 { index += 1 }
+        guard argc > 0 else { return nil }
+        for arg in 0..<argc {
+            guard index < size else { return nil }
+            let start = index
+            while index < size && buffer[index] != 0 { index += 1 }
+            if arg > 0, String(decoding: buffer[start..<index], as: UTF8.self).lowercased().contains("vite") {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+}
+
 enum Whitelist {
+    static func matches(_ input: String, name: String, appName: String? = nil, serviceKind: ServiceKind? = nil) -> Bool {
+        guard !input.isEmpty else { return false }
+        let key = input.lowercased()
+        return key == name.lowercased() || key == appName?.lowercased() || key == serviceKind?.rawValue
+    }
+
     static let key = "whitelist"
     static let defaults = [["name": "飞书", "match": "com.electron.lark"], ["name": "微信", "match": "com.tencent.xinWeChat"]]
     static var items: [[String: String]] {
@@ -303,8 +361,10 @@ struct Item: Encodable {
     let action: Action, tier: String, targets: [Target], footprintBytes: UInt64
     let defaultSelected: Bool, autoEligible: Bool, reasonCodes: [String], skipReason: String?
 
+    var serviceKind: ServiceKind? = nil
+
     enum CodingKeys: String, CodingKey {
-        case id, category, name, classification, action, tier, targets, footprintBytes
+        case id, category, name, classification, action, tier, targets, footprintBytes, serviceKind
         case defaultSelected, autoEligible, reasonCodes, skipReason
     }
 
@@ -312,6 +372,7 @@ struct Item: Encodable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(category, forKey: .category)
+        try c.encode(serviceKind, forKey: .serviceKind)
         try c.encode(name, forKey: .name)
         try c.encode(classification, forKey: .classification)
         try c.encode(action, forKey: .action)
@@ -403,6 +464,9 @@ struct Report: Encodable {
         availableDeltaBytes = before.flatMap { start in after.availableBytes.map { $0 - start } }
     }
 
+    // 空选也没有逐项结果。只有清单同时带警告时才表示本次无法开始。
+    var didNotStart: Bool { results.isEmpty && !plan.warnings.isEmpty }
+
     var summary: String {
         guard let delta = availableDeltaBytes else { return "可用内存变化未知" }
         return "可用内存 " + (delta < 0 ? "−" : "+") + fmt(delta.magnitude)
@@ -414,6 +478,7 @@ struct Snapshot {
     var checks: Checks?
     var protected: [pid_t: String]
     let chrome: ChromeProcesses
+    let serviceKinds: [pid_t: ServiceKind]
 
     init(_ list: [Proc], checks: Checks?, sampling: Bool = false, previousChrome: ChromeProcesses? = nil, complete: Bool = true) {
         procs = list
@@ -421,37 +486,60 @@ struct Snapshot {
         byPID = Dictionary(list.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         children = Dictionary(grouping: list.filter { $0.ppid > 1 }, by: \.ppid)
         let matches = Whitelist.items.compactMap { $0["match"] }.filter { !$0.isEmpty }
-        let apps: [(pid_t, String, String)] = sampling ? [] : onMain {
-            NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String, String)? in
+        let custom = matches.filter { $0 != "com.electron.lark" && $0 != "com.tencent.xinWeChat" }
+        let paths = custom.filter { $0.contains("/") }
+        let names = custom.filter { !$0.contains("/") }
+        let protectVite = names.contains { Whitelist.matches($0, name: "Vite") }
+        // 平时没有自定义名称时，采样不需要查询应用列表。
+        let apps: [(pid: pid_t, id: String, path: String, name: String)] = sampling && names.isEmpty ? [] : onMain {
+            NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String, String, String)? in
                 guard let url = app.bundleURL else { return nil }
-                return (app.processIdentifier, app.bundleIdentifier ?? "", url.path + "/")
+                return (app.processIdentifier, app.bundleIdentifier ?? "", url.path + "/", names.isEmpty ? "" : app.localizedName ?? "")
             }
         }
-        let browser = apps.first { $0.1 == chromeID }
+        let browser = apps.first { $0.id == chromeID }
         var chrome = ChromeProcesses(list, previous: previousChrome, complete: complete,
-                                     mainPID: browser?.0, bundlePath: browser?.2)
-        let whitePaths = apps.filter { matches.contains($0.1) }.map { $0.2 }
+                                     mainPID: browser?.pid, bundlePath: browser?.path)
+        let whitePaths = apps.filter { app in
+            matches.contains(app.id) || names.contains { Whitelist.matches($0, name: app.name) }
+        }.map(\.path)
+        var kinds = [pid_t: ServiceKind]()
         var groups: [pid_t: String] = [:]
         let security = ["/AirWatch/", "/DLP3.0/", "/sangfor/", "/aTrust.app/", "/Microsoft Defender.app/",
                         "/Microsoft/Defender/", "/com.microsoft.wdav.", "/iDesk.app/"]
-        let custom = matches.filter { $0 != "com.electron.lark" && $0 != "com.tencent.xinWeChat" }
         let protectWeChat = matches.contains("com.tencent.xinWeChat")
+        let uid = getuid()
         for p in list {
+            let name = p.name
+            var kind: ServiceKind?
+            if p.uid == uid, !sampling || !names.isEmpty, orphanNames.contains(name) || name == "vite" {
+                // 没有自定义名称的常规采样不需要读启动参数。
+                kind = ServiceKind.identify(p)
+                kinds[p.pid] = kind
+            }
             // 固定路径片段均为 ASCII。一次取出 UTF-8 路径，避免在每个进程上重复桥接和分词。
             p.path.withCString { path in
                 func has(_ part: String) -> Bool { strstr(path, part) != nil }
                 if has("/VibeBoss.app/") || has("/VibeBoss (dev).app/") { groups[p.pid] = "VibeBoss" }
                 else if has("/LarkShell/") || has("/McpService.xpc/") { groups[p.pid] = "飞书 MCP" }
                 else if has("/Lark.app/") || has("/Feishu.app/") || has("com.electron.lark") { groups[p.pid] = "飞书" }
-                else if p.name == "WindowServer" { groups[p.pid] = p.name }
-                else if p.name == "awcmd" || security.contains(where: has) {
-                    groups[p.pid] = p.name == "awcmd" ? "公司管理服务 · awcmd" : "公司管理服务"
-                } else if custom.contains(where: { $0 == p.name || p.path.contains($0) }) ||
-                            whitePaths.contains(where: p.path.hasPrefix) || (protectWeChat && (has("/WeChat.app/") || has("com.tencent.xinWeChat"))) {
-                    groups[p.pid] = "白名单 · \(p.name)"
+                else if name == "WindowServer" { groups[p.pid] = name }
+                else if name == "awcmd" || security.contains(where: has) {
+                    groups[p.pid] = name == "awcmd" ? "公司管理服务 · awcmd" : "公司管理服务"
+                } else {
+                    // 已保存的路径仍按路径匹配。按名称添加时不拿目录名当服务名。
+                    let appName = names.isEmpty || !has(".app/") ? nil : p.path.split(separator: "/").first { $0.hasSuffix(".app") }.map { String($0.dropLast(4)) }
+                    if names.contains(where: { Whitelist.matches($0, name: name, appName: appName, serviceKind: kind) }) ||
+                        paths.contains(where: p.path.contains) || whitePaths.contains(where: p.path.hasPrefix) ||
+                        (protectWeChat && (has("/WeChat.app/") || has("com.tencent.xinWeChat"))) {
+                        groups[p.pid] = "白名单 · \(kind?.displayName ?? name)"
+                    } else if protectVite && kind == nil && p.uid == uid && ServiceKind(name: name) == .node {
+                        groups[p.pid] = "无法确认服务类型"
+                    }
                 }
             }
         }
+        serviceKinds = kinds
         // 独立的 XPC 宿主也从自己的路径开始保护，外部 node、Agent、MCP 继承祖先的保护。
         var work = Array(groups.keys)
         while let parent = work.popLast() {
@@ -635,7 +723,7 @@ final class Cleaner {
     func plan(rechecking: Bool = false) -> Plan {
         guard var list = allProcs() else {
             tracker = IdleTracker()
-            return Plan(pressureLevel: currentPressure(), items: [], warnings: ["无法读取进程，全部保护"], processes: [:])
+            return Plan(pressureLevel: currentPressure(), items: [], warnings: ["没能读取正在运行的程序，这次全部保留"], processes: [:])
         }
         // top 只补充其他用户进程的展示数字，发信号前无需再查询。
         if !rechecking {
@@ -663,7 +751,9 @@ final class Cleaner {
                               targets: group.map(\.target), footprintBytes: size,
                               defaultSelected: effective != .none, autoEligible: effective != .none && auto,
                               reasonCodes: unavailable ? ["queryFailed"] : [reason],
-                              skipReason: unavailable ? "查询失败，已保护" : skip))
+                              skipReason: unavailable ? "查询失败，已保护" : skip,
+                              serviceKind: category == "devServer" || category == "orphan" || reason == "whitelist"
+                                  ? s.serviceKinds[root.pid] : nil))
             accounted.formUnion(group.map(\.pid))
         }
 
@@ -679,13 +769,14 @@ final class Cleaner {
                 let group = members.sorted { order($0) < order($1) }
                 add("chrome", label, group, "chrome", "由 Chrome 管理内存")
                 continue
+            case "无法确认服务类型": code = "queryFailed"; reason = "无法确认是否在白名单中，已保留"
             case "WindowServer": code = "windowServer"; reason = "系统窗口服务"
-            case "系统托管": code = "launchd"; reason = "已确认由系统托管"
+            case "系统托管": code = "launchd"; reason = "由系统管理，留给系统处理"
             case "当前调用链": code = "caller"; reason = "清理工具及其调用者"
             case let name where name.hasPrefix("公司管理服务"): code = "managedSoftware"; reason = "公司管理服务"
             default: code = "whitelist"; reason = "白名单"
             }
-            add("protected", label, members.sorted { $0.pid < $1.pid }, code, reason)
+            add("protected", code == "launchd" ? "系统管理的程序" : label, members.sorted { $0.pid < $1.pid }, code, reason)
         }
 
         for p in s.procs where p.uid == getuid() && orphanNames.contains(p.name) && !accounted.contains(p.pid) {
@@ -701,16 +792,16 @@ final class Cleaner {
             if p.ppid != 1 { protect("parentAlive", "父进程仍在运行"); continue }
             if p.tty { protect("terminal", "仍连接终端"); continue }
             if group.contains(where: { !$0.identified || $0.cpu == nil || $0.uid != getuid() || s.protected[$0.pid] != nil }) {
-                protect("protectedTree", "子树含受保护或无法识别的进程"); continue
+                protect("protectedTree", "关联的程序需要保留"); continue
             }
             // PID 1 也是系统会话的首进程。即使托管列表漏行，也不清同会话或会话不明的进程。
             if checks.managed.contains(p.pid) {
                 hosts[p.target] = "系统托管"
-                protect("launchd", "由系统托管"); continue
+                protect("launchd", "由系统管理，留给系统处理"); continue
             }
             if getsid(p.pid) <= 1 { protect("systemSession", "属于系统会话或会话未知"); continue }
             if group.contains(where: { checks.connected.contains($0.pid) }) {
-                protect("connected", "进程树有网络连接"); continue
+                protect("connected", "仍有连接，已保留"); continue
             }
             guard group.count == 1, completeTree(group) else {
                 protect("unknownChild", "有子进程或无法确认子进程状态"); continue
@@ -745,7 +836,7 @@ final class Cleaner {
             guard independent, tracker.duration(root) >= idleSessionAfter, completeTree(group),
                   group.allSatisfy({ !accounted.contains($0.pid) && !checks.listening.contains($0.pid) &&
                       !checks.connected.contains($0.pid) && !checks.managed.contains($0.pid) }) else {
-                add("aiSession", name, [p], "sessionProtected", "仅处理整棵进程树连续闲置 2 小时的独立后台会话")
+                add("aiSession", name, [p], "sessionProtected", "还不能确认这个 AI 会话已经独立运行并闲置满 2 小时")
                 continue
             }
             add("aiSession", name, group, "idleSession", action: .terminate)
@@ -763,7 +854,7 @@ final class Cleaner {
         }
         items.sort { $0.footprintBytes == $1.footprintBytes ? $0.id < $1.id : $0.footprintBytes > $1.footprintBytes }
         return Plan(pressureLevel: currentPressure(), items: items,
-                    warnings: s.checks == nil ? ["进程、端口或系统托管查询失败，全部保护"] : [], processes: s.byPID)
+                    warnings: s.checks == nil ? ["没能确认所有程序的状态，这次全部保留"] : [], processes: s.byPID)
     }
 
     private func execute(_ input: Plan, selectedIDs: Set<String>, mode: Mode,
@@ -778,7 +869,7 @@ final class Cleaner {
                 onProgress(.finished(outcome))
                 return outcome
             }
-            guard item.allowed(in: mode) else { return result("skipped", "当前模式不允许") }
+            guard item.allowed(in: mode) else { return result("skipped", "这次清理不包括它，已保留") }
             // 每次都重查资格。只有第一次复查的计数能作为判断等待期间是否活动的基准。
             func revalidate() -> [pid_t: Proc]? {
                 guard !queryFailed else { return nil }
@@ -799,7 +890,7 @@ final class Cleaner {
                 return p.identified && p.target == target && p.uid == prior.uid && p.path == prior.path && p.ppid == prior.ppid
             }
             guard let root = item.targets.first, let baseline = revalidate(), matches(root) else {
-                return result("skipped", "进程身份、状态或保护条件已变化")
+                return result("skipped", "它的状态变了，已保留")
             }
             let group = item.targets.compactMap { input.processes[$0.pid] }
             // 所有慢查询结束后，再从内核读整棵树。活动恢复或计数缺失时，重新累计闲置时间。
@@ -816,10 +907,10 @@ final class Cleaner {
                 }
                 return true
             }
-            guard stillQuiet() else { return result("skipped", "进程树活动或状态已变化") }
+            guard stillQuiet() else { return result("skipped", "刚才又在工作，已跳过") }
             for target in item.targets.reversed() {
-                guard matches(target) else { return result("skipped", "进程身份已变") }
-                guard Darwin.kill(target.pid, SIGTERM) == 0 else { return result("failed", "结束请求未送达") }
+                guard matches(target) else { return result("skipped", "已无法确认是同一个程序，已保留") }
+                guard Darwin.kill(target.pid, SIGTERM) == 0 else { return result("failed", "没能通知它退出") }
             }
             func waiting() -> Bool {
                 item.targets.contains { readProc($0.pid)?.target == $0 }
@@ -831,15 +922,15 @@ final class Cleaner {
             if waiting() && mode == .manual {
                 guard revalidate() != nil, stillQuiet() else {
                     tracker.reset(root)
-                    return result("skipped", "补杀前状态已变")
+                    return result("skipped", "它的状态变了，已停止尝试")
                 }
                 for target in item.targets.reversed() {
-                    guard matches(target) else { return result("skipped", "补杀前身份已变") }
-                    guard Darwin.kill(target.pid, SIGKILL) == 0 else { return result("failed", "进程未退出") }
+                    guard matches(target) else { return result("skipped", "已无法确认是同一个程序，已保留") }
+                    guard Darwin.kill(target.pid, SIGKILL) == 0 else { return result("failed", "程序还没退出") }
                 }
                 Thread.sleep(forTimeInterval: 0.15)
             }
-            return waiting() ? result("failed", "进程尚未退出") : result("terminated", "已结束")
+            return waiting() ? result("failed", "程序还没退出") : result("terminated", "已结束")
         }
         return Report(plan: input, results: results, before: before)
     }
@@ -852,7 +943,7 @@ final class Cleaner {
         let fd = open(Bundle.main.executablePath ?? "", O_RDONLY | O_CLOEXEC)
         defer { if fd >= 0 { close(fd) } }
         guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            let empty = Plan(pressureLevel: currentPressure(), items: [], warnings: ["已有清理任务或无法取得执行锁"], processes: [:])
+            let empty = Plan(pressureLevel: currentPressure(), items: [], warnings: ["这次未能开始清理，请稍后重试"], processes: [:])
             return Report(plan: empty, results: [], before: nil)
         }
         let input = preview ?? plan()
@@ -870,7 +961,7 @@ struct ChromeProcesses {
     private(set) var bundlePath: String
     private(set) var mainPID: pid_t?
     var targets = Set<Target>()
-    private var complete: Bool
+    private(set) var complete: Bool
 
     var presence: Presence {
         if !targets.isEmpty { return .running }
@@ -900,8 +991,19 @@ struct ChromeProcesses {
         }
     }
 
+    // 进程表即使看似完整也可能漏行。再向内核逐一核对上次见到的身份，查询失败不能算已退出。
     func confirmExit() -> Bool {
         guard let ids = processIDs() else { return false }
+        for target in targets {
+            var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.size
+            var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, target.pid]
+            guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return false }
+            if size == 0 { continue }
+            guard size == MemoryLayout<kinfo_proc>.size else { return false }
+            let start = info.kp_proc.p_starttime
+            let micros = Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec)
+            guard target.startedAt > 0, micros > 0, micros != target.startedAt else { return false }
+        }
         let list = ids.compactMap { readProc($0, sampling: true) }
         return ChromeProcesses(list, previous: self, complete: ids.count == list.count).presence == .exited
     }
@@ -924,29 +1026,144 @@ final class ChromeMonitor {
     func observe(_ processes: ChromeProcesses, confirmExit: (() -> Bool)? = nil) {
         switch processes.presence {
         case .running:
-            previous = processes
+            var remembered = processes
+            if !processes.complete, let previous {
+                // 不把旧成员混进本轮清单，它们只用于后续采样和退出确认。
+                remembered.targets.formUnion(previous.targets)
+            }
+            previous = remembered
             pending = true
             saving = lastCheck ?? .waitingForExit
         case .unknown:
             unavailable()
         case .exited:
             if pending {
-                let result = ChromePreference.maximize(at: file, confirmExit: confirmExit ?? processes.confirmExit)
+                let result = ChromePreference.maximize(at: file, confirmExit: confirmExit ?? (previous ?? processes).confirmExit)
                 pending = result == nil
                 lastCheck = result ?? .unknown
-                previous = processes
+                if !pending { previous = processes }
             }
             saving = lastCheck ?? .unknown
         }
     }
 }
 
-enum ChromePreference {
-    private static func integer(_ value: Any?) -> Int? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-        return number as? Int
+// Local State 包含大量与节省程度无关的数据。按 JSON 语法走到目标值，记录它的字节位置，
+// 不把数字转成浮点数，也不重新序列化。歧义键、非法转义、尾逗号或结构不符都放弃。
+private struct ChromeSettings {
+    private enum Invalid: Error { case json }
+    private let bytes: [UInt8]
+    private var cursor = 0
+    private(set) var levelOffset = -1
+    private(set) var saving: ChromeSaving = .unknown
+
+    init(_ data: Data) throws {
+        bytes = Array(data)
+        try object(depth: 0, path: [])
+        whitespace()
+        guard cursor == bytes.count, levelOffset >= 0 else { throw Invalid.json }
     }
 
+    private mutating func whitespace() {
+        while cursor < bytes.count {
+            switch bytes[cursor] {
+            case 9, 10, 13, 32: cursor += 1
+            default: return
+            }
+        }
+    }
+
+    private mutating func take(_ char: Unicode.Scalar) -> Bool {
+        guard cursor < bytes.count, bytes[cursor] == char.value else { return false }
+        cursor += 1
+        return true
+    }
+
+    private mutating func string() throws -> String {
+        let start = cursor
+        guard take("\"") else { throw Invalid.json }
+        var escaped = false
+        while cursor < bytes.count {
+            if take("\"") {
+                if escaped {
+                    return try JSONDecoder().decode(String.self, from: Data(bytes[start..<cursor]))
+                }
+                guard let text = String(bytes: bytes[(start + 1)..<(cursor - 1)], encoding: .utf8) else { throw Invalid.json }
+                return text
+            }
+            if take("\\") { escaped = true }
+            guard cursor < bytes.count, bytes[cursor] >= 32 else { throw Invalid.json }
+            cursor += 1
+        }
+        throw Invalid.json
+    }
+
+    private mutating func digits() throws {
+        let start = cursor
+        while cursor < bytes.count, (48...57).contains(bytes[cursor]) { cursor += 1 }
+        guard cursor > start else { throw Invalid.json }
+    }
+
+    private mutating func value(depth: Int, path: [String]?) throws {
+        guard depth <= 128, cursor < bytes.count else { throw Invalid.json }
+        switch bytes[cursor] {
+        case 123: try object(depth: depth, path: path)
+        case 91:
+            cursor += 1
+            whitespace()
+            if take("]") { return }
+            repeat {
+                whitespace()
+                try value(depth: depth + 1, path: nil)
+                whitespace()
+            } while take(",")
+            guard take("]") else { throw Invalid.json }
+        case 34: _ = try string()
+        case 116, 102, 110:
+            let literal = bytes[cursor] == 116 ? "true" : bytes[cursor] == 102 ? "false" : "null"
+            guard bytes[cursor...].starts(with: literal.utf8) else { throw Invalid.json }
+            cursor += literal.utf8.count
+        default:
+            _ = take("-")
+            if !take("0") { try digits() }
+            if take(".") { try digits() }
+            if take("e") || take("E") {
+                if !take("-") { _ = take("+") }
+                try digits()
+            }
+        }
+    }
+
+    private mutating func object(depth: Int, path: [String]?) throws {
+        whitespace()
+        guard take("{") else { throw Invalid.json }
+        whitespace()
+        if take("}") { return }
+        var keys = Set<String>()
+        repeat {
+            whitespace()
+            let key = try string()
+            whitespace()
+            guard keys.insert(key).inserted, take(":") else { throw Invalid.json }
+            whitespace()
+            let start = cursor
+            try value(depth: depth + 1, path: depth < 2 ? path.map { $0 + [key] } : nil)
+            if path == ["performance_tuning", "high_efficiency_mode"] {
+                if key == "aggressiveness" {
+                    guard cursor == start + 1, (48...50).contains(bytes[start]) else { throw Invalid.json }
+                    levelOffset = start
+                } else if key == "state" {
+                    if cursor == start + 1 && bytes[start] == 50 { saving = .maximum }
+                    if cursor == start + 1 && bytes[start] == 48 { saving = .disabled }
+                }
+            }
+            whitespace()
+        } while take(",")
+        guard take("}") else { throw Invalid.json }
+    }
+}
+
+enum ChromePreference {
     // nil 表示这轮未完成，稍后再试。已确认最大档但开关未知则返回 .unknown，不重复读文件。
     static func maximize(at url: URL, confirmExit: () -> Bool) -> ChromeSaving? {
         guard confirmExit() else { return nil }
@@ -955,24 +1172,11 @@ enum ChromePreference {
             let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard metadata.isRegularFile == true, metadata.isSymbolicLink == false else { return nil }
             let original = try Data(contentsOf: url)
-            guard var json = try JSONSerialization.jsonObject(with: original) as? [String: Any],
-                  var tuning = (json["performance_tuning"] ?? [String: Any]()) as? [String: Any],
-                  var mode = (tuning["high_efficiency_mode"] ?? [String: Any]()) as? [String: Any] else { return nil }
-            // state 是独立开关。缺失、旧实验值或类型不对时不推断用户已开启。
-            let saving: ChromeSaving
-            switch integer(mode["state"]) {
-            case 2: saving = .maximum
-            case 0: saving = .disabled
-            default: saving = .unknown
-            }
-            if let value = mode["aggressiveness"] {
-                guard let level = integer(value), (0...2).contains(level) else { return nil }
-                if level == 2 { return saving }
-            }
-            mode["aggressiveness"] = 2
-            tuning["high_efficiency_mode"] = mode
-            json["performance_tuning"] = tuning
-            let data = try JSONSerialization.data(withJSONObject: json, options: [.withoutEscapingSlashes])
+            let settings = try ChromeSettings(original)
+            let offset = settings.levelOffset
+            if original[offset] == UInt8(ascii: "2") { return settings.saving }
+            var data = original
+            data[offset] = UInt8(ascii: "2")
             let backup = url.appendingPathExtension("maccleaner-\(UUID().uuidString).bak")
             let staged = url.appendingPathExtension("maccleaner-\(UUID().uuidString).tmp")
             guard confirmExit(), try Data(contentsOf: url) == original else { return nil }
@@ -982,9 +1186,11 @@ enum ChromePreference {
             try fm.copyItem(at: backup, to: staged)
             defer { try? fm.removeItem(at: staged) }
             try data.write(to: staged)
-            guard confirmExit(), try Data(contentsOf: url) == original,
+            // 读回待替换文件，目标数字必须为 2，其余每个字节都必须与原文件相同。
+            guard try Data(contentsOf: staged) == data,
+                  confirmExit(), try Data(contentsOf: url) == original,
                   rename(staged.path, url.path) == 0 else { return nil }
-            return saving
+            return settings.saving
         } catch { return nil }
     }
 }

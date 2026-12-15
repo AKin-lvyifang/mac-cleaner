@@ -223,26 +223,11 @@ enum Classifier {
         var name = item.name
         if name.hasPrefix("白名单 · ") { name = String(name.dropFirst("白名单 · ".count)) }
         if name == "当前调用链" { return "Mac Cleaner" }
-        if let kind = language(item, plan: plan) {
+        if let kind = item.serviceKind {
             let suffix = item.category == "devServer" ? " 开发服务" : item.category == "orphan" ? " 残留进程" : ""
-            if !suffix.isEmpty { return ["node": "node", "vite": "Vite", "python": "Python"][kind]! + suffix }
+            if !suffix.isEmpty { return kind.displayName + suffix }
         }
         return name
-    }
-
-    static let pythonNames: Set<String> = ["python", "python3", "Python", "uv", "uvx"]
-    static let nodeNames: Set<String> = ["node", "npx", "npm", "tsx"]
-
-    /// 开发服务的语言：进程名判断 node / Python；node 的启动参数里带 vite 时显示 Vite。
-    static func language(_ item: Item, plan: Plan) -> String? {
-        guard ["devServer", "orphan"].contains(item.category) || item.reasonCodes.first == "whitelist" else { return nil }
-        let first = item.name.replacingOccurrences(of: "白名单 · ", with: "").split(separator: " ").first.map(String.init) ?? ""
-        if first.lowercased() == "vite" { return "vite" }
-        if pythonNames.contains(first) || first.lowercased() == "python" { return "python" }
-        guard nodeNames.contains(first) else { return nil }
-        if let root = item.targets.first, plan.processes[root.pid]?.target == root,
-           arguments(root.pid).dropFirst().contains(where: { $0.lowercased().contains("vite") }) { return "vite" }
-        return "node"
     }
 
     static let knownApps: [String: String] = [
@@ -259,7 +244,7 @@ enum Classifier {
         if codes.contains("windowServer") { return .app(monitor) }
         if isSystem(item) { return .app(settings) }
         if codes.first == "caller" { return .cleaner }
-        if let kind = language(item, plan: plan) { return .language(kind) }
+        if let kind = item.serviceKind { return .language(kind.rawValue) }
         if item.category == "aiSession" {
             return item.name.hasPrefix("claude") && exists(knownApps["Claude"]!) ? .app(knownApps["Claude"]!) : .generic
         }
@@ -287,36 +272,13 @@ enum Classifier {
                 return .app(dir + bundle)
             }
         }
-        let lower = name.lowercased()
-        if lower == "vite" { return .language("vite") }
-        if pythonNames.contains(name) || lower == "python" { return .language("python") }
-        if nodeNames.contains(name) { return .language("node") }
+        if let kind = ServiceKind(name: name) { return .language(kind.rawValue) }
         if let path = knownApps[name], exists(path) { return .app(path) }
         return .generic
     }
 
     static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
 
-    /// 读当前用户进程的启动参数，只在打开面板时对少数开发服务调用。
-    static func arguments(_ pid: pid_t) -> [String] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return [] }
-        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
-        var index = 4
-        while index < size && buffer[index] != 0 { index += 1 }   // 可执行路径
-        while index < size && buffer[index] == 0 { index += 1 }
-        var result = [String]()
-        while result.count < argc && index < size {
-            let start = index
-            while index < size && buffer[index] != 0 { index += 1 }
-            result.append(String(decoding: buffer[start..<index], as: UTF8.self))
-            index += 1
-        }
-        return result
-    }
 }
 
 // MARK: - 面板状态（只活在面板打开期间）
@@ -468,7 +430,7 @@ final class PanelModel: ObservableObject {
     }
 
     func inWhitelist(_ name: String) -> Bool {
-        whitelist.contains { ($0["name"] ?? "").lowercased() == name.lowercased() }
+        whitelist.contains { Whitelist.matches(name, name: $0["name"] ?? "") }
     }
 
     func back() {
@@ -1398,7 +1360,7 @@ struct WhitelistPage: View {
     var addingBody: some View {
         let input = model.query.trimmingCharacters(in: .whitespaces)
         let choices = model.runningChoices()
-        let exact = choices.first { $0.name.lowercased() == input.lowercased() }
+        let exact = choices.first { Whitelist.matches(input, name: $0.name) }
         let exists = !input.isEmpty && model.inWhitelist(input)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
