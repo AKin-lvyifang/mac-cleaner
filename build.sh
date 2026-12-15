@@ -4,7 +4,7 @@
 # ./build.sh --dmg  另外生成 build/MacCleaner-<版本>.dmg 用于分发
 set -e
 cd "$(dirname "$0")"
-VERSION="1.2.0"
+VERSION="1.3.0"
 LABEL="io.github.maccleaner"
 STAGE="build/Mac Cleaner.app"
 APP="/Applications/Mac Cleaner.app"
@@ -12,7 +12,7 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 mkdir -p build
 for arch in arm64 x86_64; do
-  swiftc -O -target $arch-apple-macos13.0 MacCleaner.swift -o build/MacCleaner-$arch
+  swiftc -O -target $arch-apple-macos13.0 MacCleaner.swift Panel.swift -o build/MacCleaner-$arch
 done
 lipo -create build/MacCleaner-arm64 build/MacCleaner-x86_64 -output build/MacCleaner
 

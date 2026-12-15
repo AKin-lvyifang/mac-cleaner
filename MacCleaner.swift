@@ -22,7 +22,6 @@ let devServerCPUPerSecond = 0.1 / sampleInterval  // 每 30 秒 100 毫秒，按
 let userServices: Set<String> = ["fileproviderd", "exchangesyncd", "cloudd", "bird", "photoanalysisd", "mediaanalysisd",
                                  "photolibraryd", "suggestd", "corespotlightd", "chronod", "NotificationCenter"]
 let chromeID = "com.google.Chrome"
-let chromeLimit = 2 * GB
 
 enum Whitelist {
     static let key = "whitelist"
@@ -266,7 +265,7 @@ struct Checks {
     }
 }
 
-func pressureLevel() -> Int {   // 1 正常 / 2 紧张 / 4 严重
+func currentPressure() -> Int {   // 1 正常 / 2 紧张 / 4 严重
     var v: Int32 = 0; var s = MemoryLayout<Int32>.size
     sysctlbyname("kern.memorystatus_vm_pressure_level", &v, &s, nil, 0)
     return Int(v)
@@ -296,8 +295,8 @@ func onMain<T>(_ work: () -> T) -> T {
 
 // MARK: - 清单与连续观测
 
-enum Action: String, Encodable { case none, terminate, restartApp }
-enum Mode { case manual, automatic, explicitChrome }
+enum Action: String, Encodable { case none, terminate }
+enum Mode { case manual, automatic }
 
 struct Item: Encodable {
     let id: String, category: String, name: String, classification: String
@@ -337,7 +336,7 @@ struct Item: Encodable {
         case "abandoned": state = "已确认废弃"
         case "idle": state = "疑似闲置"
         case _ where !defaultSelected: state = "跳过"
-        default: state = action == .terminate ? "结束" : "重启"
+        default: state = "结束"
         }
         return "\(displayName) · \(state) · 约 \(fmt(footprintBytes))" + (skipReason.map { " · " + $0 } ?? "")
     }
@@ -349,28 +348,61 @@ struct Item: Encodable {
         case .automatic:
             return autoEligible && action == .terminate &&
                 (category == "orphan" || (category == "devServer" && classification == "abandoned"))
-        case .explicitChrome: return category == "chrome" && action == .restartApp
         }
+    }
+}
+
+struct MemoryReading: Encodable {
+    let totalBytes: UInt64
+    let availableBytes: Int64?
+
+    init(totalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory, availableBytes: Int64? = availableMemory()) {
+        self.totalBytes = totalBytes
+        self.availableBytes = availableBytes
+    }
+
+    enum CodingKeys: String, CodingKey { case totalBytes, availableBytes }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(totalBytes, forKey: .totalBytes)
+        try c.encode(availableBytes, forKey: .availableBytes) // 读不到时保留 null
     }
 }
 
 struct Plan: Encodable {
     let schemaVersion = 1
     let generatedAt = Date()
+    let memory = MemoryReading()
     let pressureLevel: Int
     let items: [Item]
     let warnings: [String]
     let processes: [pid_t: Proc]  // 仅留在内存，执行前比对路径、父子关系和用户
-    enum CodingKeys: String, CodingKey { case schemaVersion, generatedAt, pressureLevel, items, warnings }
+    enum CodingKeys: String, CodingKey { case schemaVersion, generatedAt, memory, pressureLevel, items, warnings }
     func selected(_ mode: Mode) -> Set<String> { Set(items.filter { $0.allowed(in: mode) }.map(\.id)) }
 }
 
-struct Outcome: Encodable {
+enum CleaningProgress {
+    case started(String)
+    case finished(Outcome)
+}
+
+struct Outcome: Encodable, Equatable {
     let id: String, status: String, detail: String
 }
 
 struct Report: Encodable {
-    let plan: Plan, results: [Outcome], availableDeltaBytes: Int64?
+    let plan: Plan, results: [Outcome]
+    let memory: MemoryReading, pressureLevel: Int, availableDeltaBytes: Int64?
+
+    init(plan: Plan, results: [Outcome], before: Int64?) {
+        self.plan = plan
+        self.results = results
+        let after = MemoryReading()
+        memory = after
+        pressureLevel = currentPressure()
+        availableDeltaBytes = before.flatMap { start in after.availableBytes.map { $0 - start } }
+    }
+
     var summary: String {
         guard let delta = availableDeltaBytes else { return "可用内存变化未知" }
         return "可用内存 " + (delta < 0 ? "−" : "+") + fmt(delta.magnitude)
@@ -381,9 +413,9 @@ struct Snapshot {
     let procs: [Proc], byPID: [pid_t: Proc], children: [pid_t: [Proc]]
     var checks: Checks?
     var protected: [pid_t: String]
-    let chromePID: pid_t?, chromeFront: Bool
+    let chrome: ChromeProcesses
 
-    init(_ list: [Proc], checks: Checks?, frontmost: String? = nil, sampling: Bool = false) {
+    init(_ list: [Proc], checks: Checks?, sampling: Bool = false, previousChrome: ChromeProcesses? = nil, complete: Bool = true) {
         procs = list
         self.checks = checks
         byPID = Dictionary(list.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
@@ -395,9 +427,9 @@ struct Snapshot {
                 return (app.processIdentifier, app.bundleIdentifier ?? "", url.path + "/")
             }
         }
-        chromePID = apps.first { $0.1 == chromeID }?.0
-        let foreground = sampling ? nil : (frontmost ?? onMain { NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
-        chromeFront = foreground == nil || foreground == chromeID
+        let browser = apps.first { $0.1 == chromeID }
+        var chrome = ChromeProcesses(list, previous: previousChrome, complete: complete,
+                                     mainPID: browser?.0, bundlePath: browser?.2)
         let whitePaths = apps.filter { matches.contains($0.1) }.map { $0.2 }
         var groups: [pid_t: String] = [:]
         let security = ["/AirWatch/", "/DLP3.0/", "/sangfor/", "/aTrust.app/", "/Microsoft Defender.app/",
@@ -433,6 +465,21 @@ struct Snapshot {
             guard p.ppid != caller else { break }
             caller = p.ppid
         }
+        // 已命中白名单等保护的成员保留原分组。其余 Chrome 进程和后代均不进入候选。
+        let whiteChrome = chrome.mainPID.flatMap { groups[$0] }.flatMap { $0.hasPrefix("白名单") ? $0 : nil }
+        var pending = Array(chrome.targets)
+        while let target = pending.popLast() {
+            let label = groups[target.pid]
+            if let whiteChrome, label == nil || label?.hasPrefix("白名单") == true {
+                groups[target.pid] = whiteChrome
+            } else if label == nil {
+                groups[target.pid] = "Chrome"
+            }
+            for child in children[target.pid] ?? [] where chrome.targets.insert(child.target).inserted {
+                pending.append(child.target)
+            }
+        }
+        self.chrome = chrome
         protected = groups
     }
 
@@ -569,19 +616,26 @@ final class Cleaner {
         return s
     }
 
-    func sample() {
-        guard let ids = processIDs() else { tracker = IdleTracker(); return }
+    func sample(chrome: ChromeMonitor? = nil) {
+        guard let ids = processIDs() else {
+            tracker = IdleTracker()
+            chrome?.unavailable()
+            return
+        }
         // 仅移除内核确认已消失的 PID。读不到属性的存活进程不能丢失已有保护。
         let live = Set(ids)
         hosts = hosts.filter { live.contains($0.key.pid) }
-        let snapshot = Snapshot(ids.compactMap { readProc($0, sampling: true) }, checks: Checks(), sampling: true)
+        let list = ids.compactMap { readProc($0, sampling: true) }
+        let snapshot = Snapshot(list, checks: Checks(), sampling: true, previousChrome: chrome?.previous,
+                                complete: list.count == ids.count)
         _ = observe(snapshot, now: Date.timeIntervalSinceReferenceDate, sampling: true)
+        chrome?.observe(snapshot.chrome)
     }
 
     func plan(rechecking: Bool = false) -> Plan {
         guard var list = allProcs() else {
             tracker = IdleTracker()
-            return Plan(pressureLevel: pressureLevel(), items: [], warnings: ["无法读取进程，全部保护"], processes: [:])
+            return Plan(pressureLevel: currentPressure(), items: [], warnings: ["无法读取进程，全部保护"], processes: [:])
         }
         // top 只补充其他用户进程的展示数字，发信号前无需再查询。
         if !rechecking {
@@ -597,18 +651,17 @@ final class Cleaner {
         var items: [Item] = [], accounted = Set<pid_t>()
 
         func add(_ category: String, _ name: String, _ group: [Proc], _ reason: String,
-                 _ skip: String? = nil, action: Action = .none, kind: String = "candidate", auto: Bool = false,
-                 select: Bool = true, bytes: UInt64? = nil) {
+                 _ skip: String? = nil, action: Action = .none, kind: String = "candidate", auto: Bool = false) {
             guard let root = group.first else { return }
             let unavailable = s.checks == nil && action != .none
             let effective: Action = unavailable ? .none : action
             let target = root.target
-            let size = bytes ?? group.reduce(UInt64(0)) { $0 + $1.footprint }
+            let size = group.reduce(UInt64(0)) { $0 + $1.footprint }
             items.append(Item(id: "\(category):\(target.pid):\(target.startedAt)", category: category, name: name,
                               classification: effective == .none ? "protected" : kind, action: effective,
                               tier: effective == .none ? "none" : (auto ? "light" : "heavy"),
                               targets: group.map(\.target), footprintBytes: size,
-                              defaultSelected: effective != .none && select, autoEligible: effective != .none && auto,
+                              defaultSelected: effective != .none, autoEligible: effective != .none && auto,
                               reasonCodes: unavailable ? ["queryFailed"] : [reason],
                               skipReason: unavailable ? "查询失败，已保护" : skip))
             accounted.formUnion(group.map(\.pid))
@@ -620,6 +673,12 @@ final class Cleaner {
             switch label {
             case "VibeBoss": code = "vibeBoss"; reason = "会话和工具由 VibeBoss 自行回收"
             case "飞书", "飞书 MCP": code = "lark"; reason = "飞书及其工具服务"
+            case "Chrome":
+                // 主进程排在第一位，面板据此取应用图标。
+                func order(_ p: Proc) -> pid_t { p.pid == s.chrome.mainPID ? 0 : p.pid }
+                let group = members.sorted { order($0) < order($1) }
+                add("chrome", label, group, "chrome", "由 Chrome 管理内存")
+                continue
             case "WindowServer": code = "windowServer"; reason = "系统窗口服务"
             case "系统托管": code = "launchd"; reason = "已确认由系统托管"
             case "当前调用链": code = "caller"; reason = "清理工具及其调用者"
@@ -627,24 +686,6 @@ final class Cleaner {
             default: code = "whitelist"; reason = "白名单"
             }
             add("protected", label, members.sorted { $0.pid < $1.pid }, code, reason)
-        }
-
-        if let pid = s.chromePID, let main = s.byPID[pid], s.protected[pid] == nil {
-            let group = s.tree(main)
-            let size = group.reduce(UInt64(0)) { $0 + $1.footprint }
-            if !completeTree(group) {
-                add("chrome", "Chrome", [main], "incompleteTree", "Chrome 进程树不完整", bytes: size)
-            } else if group.contains(where: { s.protected[$0.pid] != nil || !$0.identified || $0.uid != getuid() || $0.cpu == nil }) {
-                add("chrome", "Chrome", [main], "protectedChild", "含受保护或身份不明的进程", bytes: size)
-            } else if ProcessInfo.processInfo.environment["MC_NO_APPS"] != nil || size < chromeLimit {
-                add("chrome", "Chrome", [main], "disabledOrSmall", "已禁用 App 重启或未达阈值", bytes: size)
-            } else {
-                // 只向主应用请求退出，但复核和退出确认要覆盖每一个已知助手。
-                add("chrome", "Chrome", group, s.chromeFront ? "foreground" : "aboveLimit",
-                    s.chromeFront ? "前台使用中，需单独选择重启" : nil,
-                    action: .restartApp, select: !s.chromeFront, bytes: size)
-            }
-            accounted.formUnion(group.map(\.pid))
         }
 
         for p in s.procs where p.uid == getuid() && orphanNames.contains(p.name) && !accounted.contains(p.pid) {
@@ -717,211 +758,234 @@ final class Cleaner {
             add("userService", p.name, [p], "largeUserService", action: .terminate)
         }
         for p in s.procs where p.footprint > GB && !accounted.contains(p.pid) {
-            add("other", p.name.isEmpty ? "未知进程" : p.name, [p], "noRule", "不在清理范围")
+            add("other", p.name.isEmpty ? "未知进程" : p.name, [p],
+                p.uid == 0 ? "rootService" : "noRule", p.uid == 0 ? "系统服务" : "不在清理范围")
         }
         items.sort { $0.footprintBytes == $1.footprintBytes ? $0.id < $1.id : $0.footprintBytes > $1.footprintBytes }
-        return Plan(pressureLevel: pressureLevel(), items: items,
+        return Plan(pressureLevel: currentPressure(), items: items,
                     warnings: s.checks == nil ? ["进程、端口或系统托管查询失败，全部保护"] : [], processes: s.byPID)
     }
 
-    func execute(_ input: Plan, selectedIDs: Set<String>, mode: Mode) -> Report {
+    private func execute(_ input: Plan, selectedIDs: Set<String>, mode: Mode,
+                         onProgress: (CleaningProgress) -> Void) -> Report {
         let before = availableMemory()
         let chosen = input.items.filter { selectedIDs.contains($0.id) }
         var queryFailed = !input.warnings.isEmpty
         let results = chosen.map { item -> Outcome in
+            onProgress(.started(item.id))
             func result(_ status: String, _ detail: String) -> Outcome {
-                Outcome(id: item.id, status: status, detail: detail)
+                let outcome = Outcome(id: item.id, status: status, detail: detail)
+                onProgress(.finished(outcome))
+                return outcome
             }
             guard item.allowed(in: mode) else { return result("skipped", "当前模式不允许") }
-            // 不信任旧清单。重新检查连接、托管、子进程、白名单、前台状态及分类。
-            var baseline = [pid_t: Proc]()
-            func stillEligible() -> Bool {
-                guard !queryFailed else { return false }
+            // 每次都重查资格。只有第一次复查的计数能作为判断等待期间是否活动的基准。
+            func revalidate() -> [pid_t: Proc]? {
+                guard !queryFailed else { return nil }
                 let fresh = plan(rechecking: true)
-                baseline = fresh.processes  // 本轮外部查询开始前的计数
-                if !fresh.warnings.isEmpty { queryFailed = true; return false }
+                if !fresh.warnings.isEmpty { queryFailed = true; return nil }
                 guard let current = fresh.items.first(where: { $0.id == item.id }),
                       current.allowed(in: mode), current.action == item.action,
-                      current.classification == item.classification, Set(current.targets) == Set(item.targets) else { return false }
-                return item.targets.allSatisfy { target in
-                    guard let prior = input.processes[target.pid], let live = fresh.processes[target.pid] else { return false }
-                    return prior.target == target && live.target == target && prior.uid == live.uid &&
-                        prior.ppid == live.ppid && prior.path == live.path
-                }
+                      current.classification == item.classification, Set(current.targets) == Set(item.targets),
+                      item.targets.allSatisfy({ target in
+                          guard let prior = input.processes[target.pid], let live = fresh.processes[target.pid] else { return false }
+                          return prior.target == target && live.target == target && prior.uid == live.uid &&
+                              prior.ppid == live.ppid && prior.path == live.path
+                      }) else { return nil }
+                return fresh.processes
             }
             func matches(_ target: Target) -> Bool {
                 guard let prior = input.processes[target.pid], let p = readProc(target.pid) else { return false }
                 return p.identified && p.target == target && p.uid == prior.uid && p.path == prior.path && p.ppid == prior.ppid
             }
-            guard let root = item.targets.first, stillEligible(), matches(root) else {
+            guard let root = item.targets.first, let baseline = revalidate(), matches(root) else {
                 return result("skipped", "进程身份、状态或保护条件已变化")
             }
-            switch item.action {
-            case .none: return result("skipped", "受保护")
-            case .restartApp:
-                let group = item.targets.compactMap { input.processes[$0.pid] }
-                guard group.count == item.targets.count, group.allSatisfy({ matches($0.target) }) else {
-                    return result("skipped", "Chrome 进程树已变化")
+            let group = item.targets.compactMap { input.processes[$0.pid] }
+            // 所有慢查询结束后，再从内核读整棵树。活动恢复或计数缺失时，重新累计闲置时间。
+            func stillQuiet() -> Bool {
+                guard group.count == item.targets.count, completeTree(group),
+                      group.allSatisfy({ prior in
+                          guard let start = baseline[prior.pid], let end = readProc(prior.pid) else { return false }
+                          return end.target == prior.target && end.uid == prior.uid && end.ppid == prior.ppid &&
+                              end.path == prior.path && end.cpu != nil && end.cpu == start.cpu &&
+                              end.disk != nil && end.disk == start.disk
+                      }) else {
+                    tracker.reset(root)
+                    return false
                 }
-                let status = restartChrome(group, explicit: mode == .explicitChrome)
-                return result(status.0, status.1)
-            case .terminate:
-                let group = item.targets.compactMap { input.processes[$0.pid] }
-                // 所有慢查询结束后，再从内核读整棵树。活动恢复或计数缺失时，重新累计闲置时间。
-                func stillQuiet() -> Bool {
-                    guard group.count == item.targets.count, completeTree(group),
-                          group.allSatisfy({ prior in
-                              guard let start = baseline[prior.pid], let end = readProc(prior.pid) else { return false }
-                              return end.target == prior.target && end.uid == prior.uid && end.ppid == prior.ppid &&
-                                  end.path == prior.path && end.cpu != nil && end.cpu == start.cpu &&
-                                  end.disk != nil && end.disk == start.disk
-                          }) else {
-                        tracker.reset(root)
-                        return false
-                    }
-                    return true
-                }
-                guard stillQuiet() else { return result("skipped", "进程树活动或状态已变化") }
-                for target in item.targets.reversed() {
-                    guard matches(target) else { return result("skipped", "进程身份已变") }
-                    guard Darwin.kill(target.pid, SIGTERM) == 0 else { return result("failed", "结束请求未送达") }
-                }
-                func waiting() -> Bool {
-                    item.targets.contains { readProc($0.pid)?.target == $0 }
-                }
-                for _ in 0..<20 {
-                    if !waiting() { break }
-                    Thread.sleep(forTimeInterval: 0.1)
-                }
-                if waiting() && mode == .manual {
-                    guard stillEligible(), stillQuiet() else { return result("skipped", "补杀前状态已变") }
-                    for target in item.targets.reversed() {
-                        guard matches(target) else { return result("skipped", "补杀前身份已变") }
-                        guard Darwin.kill(target.pid, SIGKILL) == 0 else { return result("failed", "进程未退出") }
-                    }
-                    Thread.sleep(forTimeInterval: 0.15)
-                }
-                return waiting() ? result("failed", "进程尚未退出") : result("terminated", "已结束")
+                return true
             }
+            guard stillQuiet() else { return result("skipped", "进程树活动或状态已变化") }
+            for target in item.targets.reversed() {
+                guard matches(target) else { return result("skipped", "进程身份已变") }
+                guard Darwin.kill(target.pid, SIGTERM) == 0 else { return result("failed", "结束请求未送达") }
+            }
+            func waiting() -> Bool {
+                item.targets.contains { readProc($0.pid)?.target == $0 }
+            }
+            for _ in 0..<20 {
+                if !waiting() { break }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if waiting() && mode == .manual {
+                guard revalidate() != nil, stillQuiet() else {
+                    tracker.reset(root)
+                    return result("skipped", "补杀前状态已变")
+                }
+                for target in item.targets.reversed() {
+                    guard matches(target) else { return result("skipped", "补杀前身份已变") }
+                    guard Darwin.kill(target.pid, SIGKILL) == 0 else { return result("failed", "进程未退出") }
+                }
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+            return waiting() ? result("failed", "进程尚未退出") : result("terminated", "已结束")
         }
-        let after = availableMemory()
-        let delta = before.flatMap { start in after.map { $0 - start } }
-        return Report(plan: input, results: results, availableDeltaBytes: delta)
+        return Report(plan: input, results: results, before: before)
     }
 
-    /// 菜单使用串行队列，另用可执行文件上的非阻塞锁防止独立 CLI 和菜单同时动手。
-    func run(_ mode: Mode, chromePlan: Plan? = nil) -> Report {
+    /// 面板传回原始清单和勾选集合。独立命令行与自动清理在拿到执行锁后自行生成清单。
+    func run(_ mode: Mode, preview: Plan? = nil, selectedIDs: Set<String>? = nil,
+             onProgress: (CleaningProgress) -> Void = { _ in }) -> Report {
         let fd = open(Bundle.main.executablePath ?? "", O_RDONLY | O_CLOEXEC)
         defer { if fd >= 0 { close(fd) } }
         guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            let empty = Plan(pressureLevel: pressureLevel(), items: [], warnings: ["已有清理任务或无法取得执行锁"], processes: [:])
-            return Report(plan: empty, results: [], availableDeltaBytes: nil)
+            let empty = Plan(pressureLevel: currentPressure(), items: [], warnings: ["已有清理任务或无法取得执行锁"], processes: [:])
+            return Report(plan: empty, results: [], before: nil)
         }
-        let input = chromePlan ?? plan()
-        return execute(input, selectedIDs: input.selected(mode), mode: mode)
+        let input = preview ?? plan()
+        let ids = selectedIDs ?? (preview == nil ? input.selected(mode) : [])
+        return execute(input, selectedIDs: ids, mode: mode, onProgress: onProgress)
     }
 }
 
 // MARK: - Chrome
 
-enum ChromePreference {
-    enum Result: String { case updated, unchanged, running, unavailable }
+// 采样复用已读的进程表。保留上次的安装路径和精确身份，也能认出改名的 App 和尚未退出的助手。
+struct ChromeProcesses {
+    enum Presence { case running, exited, unknown }
+    private(set) var bundlePath: String
+    private(set) var mainPID: pid_t?
+    var targets = Set<Target>()
+    private var complete: Bool
 
-    static func maximize(at url: URL, isRunning: () -> Bool) -> Result {
-        guard !isRunning() else { return .running }
+    var presence: Presence {
+        if !targets.isEmpty { return .running }
+        return complete ? .exited : .unknown
+    }
+
+    init(_ list: [Proc], previous: ChromeProcesses? = nil, complete: Bool = true,
+         mainPID: pid_t? = nil, bundlePath: String? = nil) {
+        self.complete = complete
+        self.mainPID = mainPID
+        self.bundlePath = bundlePath ?? previous?.bundlePath ?? "/Applications/Google Chrome.app/"
+        let uid = getuid()
+        for p in list where p.uid == uid {
+            if !p.identified { self.complete = false }
+            // 常规采样不查询 NSWorkspace。用路径匹配，避免逐进程创建应用对象。
+            let name = p.name
+            let main = p.pid == mainPID || name == "Google Chrome"
+            if main, let range = p.path.range(of: "/Contents/MacOS/", options: .backwards) {
+                self.mainPID = p.pid
+                self.bundlePath = String(p.path[...range.lowerBound])
+            }
+            if main || previous?.targets.contains(p.target) == true ||
+                p.path.hasPrefix(self.bundlePath) || p.path.withCString({ strstr($0, "/Google Chrome.app/") != nil }) ||
+                name.hasPrefix("Google Chrome Helper") {
+                targets.insert(p.target)
+            }
+        }
+    }
+
+    func confirmExit() -> Bool {
+        guard let ids = processIDs() else { return false }
+        let list = ids.compactMap { readProc($0, sampling: true) }
+        return ChromeProcesses(list, previous: self, complete: ids.count == list.count).presence == .exited
+    }
+}
+
+enum ChromeSaving { case maximum, disabled, waitingForExit, unknown }
+
+// 仅由常驻 App 在引擎队列使用。启动和观察到运行后各检查一次，读不清时留到下轮。
+final class ChromeMonitor {
+    let file: URL
+    private(set) var previous: ChromeProcesses?
+    private(set) var saving: ChromeSaving = .unknown
+    private var lastCheck: ChromeSaving?
+    private var pending = true
+
+    init(file: URL) { self.file = file }
+
+    func unavailable() { saving = .unknown }
+
+    func observe(_ processes: ChromeProcesses, confirmExit: (() -> Bool)? = nil) {
+        switch processes.presence {
+        case .running:
+            previous = processes
+            pending = true
+            saving = lastCheck ?? .waitingForExit
+        case .unknown:
+            unavailable()
+        case .exited:
+            if pending {
+                let result = ChromePreference.maximize(at: file, confirmExit: confirmExit ?? processes.confirmExit)
+                pending = result == nil
+                lastCheck = result ?? .unknown
+                previous = processes
+            }
+            saving = lastCheck ?? .unknown
+        }
+    }
+}
+
+enum ChromePreference {
+    private static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number as? Int
+    }
+
+    // nil 表示这轮未完成，稍后再试。已确认最大档但开关未知则返回 .unknown，不重复读文件。
+    static func maximize(at url: URL, confirmExit: () -> Bool) -> ChromeSaving? {
+        guard confirmExit() else { return nil }
         do {
             let fm = FileManager.default
             let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard metadata.isRegularFile == true, metadata.isSymbolicLink == false else { return .unavailable }
+            guard metadata.isRegularFile == true, metadata.isSymbolicLink == false else { return nil }
             let original = try Data(contentsOf: url)
             guard var json = try JSONSerialization.jsonObject(with: original) as? [String: Any],
                   var tuning = (json["performance_tuning"] ?? [String: Any]()) as? [String: Any],
-                  var mode = (tuning["high_efficiency_mode"] ?? [String: Any]()) as? [String: Any] else { return .unavailable }
+                  var mode = (tuning["high_efficiency_mode"] ?? [String: Any]()) as? [String: Any] else { return nil }
+            // state 是独立开关。缺失、旧实验值或类型不对时不推断用户已开启。
+            let saving: ChromeSaving
+            switch integer(mode["state"]) {
+            case 2: saving = .maximum
+            case 0: saving = .disabled
+            default: saving = .unknown
+            }
             if let value = mode["aggressiveness"] {
-                guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                      let level = value as? Int, (0...2).contains(level) else { return .unavailable }
-                if level == 2 { return .unchanged }
+                guard let level = integer(value), (0...2).contains(level) else { return nil }
+                if level == 2 { return saving }
             }
             mode["aggressiveness"] = 2
             tuning["high_efficiency_mode"] = mode
             json["performance_tuning"] = tuning
             let data = try JSONSerialization.data(withJSONObject: json, options: [.withoutEscapingSlashes])
-            guard !isRunning() else { return .running }
             let backup = url.appendingPathExtension("maccleaner-\(UUID().uuidString).bak")
+            let staged = url.appendingPathExtension("maccleaner-\(UUID().uuidString).tmp")
+            guard confirmExit(), try Data(contentsOf: url) == original else { return nil }
             try fm.copyItem(at: url, to: backup)
-            guard try Data(contentsOf: backup) == original, try Data(contentsOf: url) == original else { return .unavailable }
-            guard !isRunning() else { return .running }
-            try data.write(to: url, options: .atomic)
-            return .updated
-        } catch { return .unavailable }
+            guard try Data(contentsOf: backup) == original else { return nil }
+            // 先在同一目录写好临时文件，最后一次核对和原子替换间不再序列化或写数据。
+            try fm.copyItem(at: backup, to: staged)
+            defer { try? fm.removeItem(at: staged) }
+            try data.write(to: staged)
+            guard confirmExit(), try Data(contentsOf: url) == original,
+                  rename(staged.path, url.path) == 0 else { return nil }
+            return saving
+        } catch { return nil }
     }
 }
 
-func waitBriefly() {
-    if Thread.isMainThread { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
-    else { Thread.sleep(forTimeInterval: 0.1) }
-}
-
-// 不依赖 compactMap 过滤后的列表。已知 PID 仍在，或存活进程的归属读不清时，配置保持原样。
-func chromeProcessesRemain(_ known: Set<pid_t>, bundlePath: String,
-                           ids: () -> [pid_t]? = processIDs, lookup: (pid_t) -> Proc? = { readProc($0) }) -> Bool {
-    guard let list = ids(), known.isDisjoint(with: list) else { return true }
-    for pid in list {
-        guard let p = lookup(pid) else { return true }
-        if p.uid == getuid() && (!p.identified || p.path.hasPrefix(bundlePath + "/") ||
-                                 p.name == "Google Chrome" || p.name.hasPrefix("Google Chrome Helper")) { return true }
-    }
-    return false
-}
-
-func restartChrome(_ group: [Proc], explicit: Bool) -> (String, String) {
-    guard let target = group.first?.target else { return ("skipped", "Chrome 身份未知") }
-    let known = Set(group.map(\.pid))
-    guard let url = onMain({ () -> URL? in
-        let instances = NSRunningApplication.runningApplications(withBundleIdentifier: chromeID)
-        let foreground = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        guard instances.count == 1, let app = instances.first, app.processIdentifier == target.pid,
-              let url = app.bundleURL, readProc(target.pid)?.target == target, completeTree(group),
-              explicit || (!app.isActive && foreground != nil && foreground != chromeID),
-              app.terminate() else { return nil }
-        return url
-    }) else { return ("skipped", "Chrome 已在前台、状态改变或取消退出") }
-
-    func running() -> Bool {
-        onMain { !NSRunningApplication.runningApplications(withBundleIdentifier: chromeID).isEmpty }
-    }
-    for _ in 0..<150 {
-        if !running() && readProc(target.pid)?.target != target { break }
-        waitBriefly()
-    }
-    guard !running(), readProc(target.pid)?.target != target else { return ("failed", "Chrome 尚未完全退出") }
-    func chromeStillPresent() -> Bool {
-        running() || chromeProcessesRemain(known, bundlePath: url.path)
-    }
-    // 主进程消失后辅助进程可能仍在退出，等它们收尾。超时只跳过调档。
-    for _ in 0..<20 {
-        if running() || !chromeStillPresent() { break }
-        waitBriefly()
-    }
-    let file = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Google/Chrome/Local State")
-    let preference = ChromePreference.maximize(at: file, isRunning: chromeStillPresent)
-    guard !running() else { return ("skipped", "Chrome 已自行启动") }
-    let cfg = NSWorkspace.OpenConfiguration()
-    cfg.activates = false; cfg.arguments = ["--restore-last-session"]
-    onMain { NSWorkspace.shared.openApplication(at: url, configuration: cfg) }
-    for _ in 0..<150 {
-        if running() {
-            switch preference {
-            case .updated: return ("restarted", "已重启，已备份并调到最大节省档")
-            case .unchanged: return ("restarted", "已重启，已是最大节省档")
-            default: return ("restarted", "已重启，未改动内存节省设置")
-            }
-        }
-        waitBriefly()
-    }
-    return ("failed", "已退出，未确认 Chrome 重新启动")
-}
 // MARK: - 白名单窗口
 
 final class WhitelistWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
@@ -1027,12 +1091,6 @@ struct PressureGate {
     mutating func finish() { busy = false }
 }
 
-func chromeChoice(_ report: Report) -> Item? {
-    report.plan.items.first { item in
-        item.allowed(in: .explicitChrome) && !report.results.contains(where: { $0.id == item.id && $0.status == "restarted" })
-    }
-}
-
 func detailLines(_ report: Report, compact: Bool) -> [String] {
     var lines = report.plan.warnings
     for entry in report.plan.items {
@@ -1062,7 +1120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var gate = PressureGate()
     var last: Report?, lastTime: Date?
     var clearHint: Timer?
-    var chromeHint = false
+    let chrome = ChromeMonitor(file: FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Google/Chrome/Local State"))
 
     var autoEnabled: Bool {
         get { UserDefaults.standard.object(forKey: "autoClean") as? Bool ?? true }
@@ -1080,10 +1139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         refreshIcon()
-        if gate.observe(pressureLevel(), at: Date.timeIntervalSinceReferenceDate, enabled: autoEnabled) {
+        if gate.observe(currentPressure(), at: Date.timeIntervalSinceReferenceDate, enabled: autoEnabled) {
             clean(.automatic)
         } else if !gate.busy {
-            queue.async { self.cleaner.sample() }
+            queue.async { self.cleaner.sample(chrome: self.chrome) }
         }
     }
 
@@ -1091,34 +1150,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let b = item.button else { return }
         let symbol = gate.busy ? "arrow.triangle.2.circlepath" : "memorychip"
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Mac Cleaner")
-        let level = pressureLevel()
+        let level = currentPressure()
         img?.isTemplate = level <= 1
         b.image = level <= 1 ? img
             : img?.withSymbolConfiguration(.init(paletteColors: [level >= 4 ? .systemRed : .systemOrange]))
     }
 
-    @objc func click() {
-        if NSApp.currentEvent?.type == .rightMouseUp || chromeHint { showMenu() } else { clean(.manual) }
+    @objc func click() { showMenu() }
+
+    func preview(_ completion: @escaping (Plan, ChromeSaving) -> Void) {
+        queue.async {
+            let plan = self.cleaner.plan()
+            let saving = self.chrome.saving
+            DispatchQueue.main.async { completion(plan, saving) }
+        }
     }
 
-    func clean(_ mode: Mode) {
-        guard mode == .automatic || gate.beginManual() else { return }
-        let original = mode == .explicitChrome ? last?.plan : nil
-        clearHint?.invalidate(); chromeHint = false; item.button?.title = ""
+    // 主线程只管门禁和界面。事件和完成通知按引擎发出顺序排入主队列。
+    @discardableResult
+    func clean(_ mode: Mode, preview: Plan? = nil, selectedIDs: Set<String>? = nil,
+               onProgress: ((CleaningProgress) -> Void)? = nil, completion: ((Report) -> Void)? = nil) -> Bool {
+        guard mode == .automatic || gate.beginManual() else { return false }
+        clearHint?.invalidate()
+        item.button?.title = ""
         refreshIcon()
         queue.async {
-            let report = self.cleaner.run(mode, chromePlan: original)
+            let report = self.cleaner.run(mode, preview: preview, selectedIDs: selectedIDs) { event in
+                if let onProgress { DispatchQueue.main.async { onProgress(event) } }
+            }
             DispatchQueue.main.async {
                 self.gate.finish()
                 self.last = report; self.lastTime = Date()
                 self.refreshIcon()
-                if mode == .automatic {
-                    self.displayHint(report)
-                } else {
-                    self.showMenu()
-                }
+                if mode == .automatic { self.displayHint(report) }
+                completion?(report)
             }
         }
+        return true
     }
 
     func displayHint(_ report: Report) {
@@ -1126,13 +1194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clearHint = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.item.button?.title = ""
-            if pressureLevel() >= 2, let chrome = chromeChoice(report) {
-                self.chromeHint = true
-                self.item.button?.title = " Chrome " + fmt(chrome.footprintBytes)
-                self.clearHint = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in
-                    self?.item.button?.title = ""; self?.chromeHint = false
-                }
-            }
+            self.last = nil
+            self.lastTime = nil
         }
     }
 
@@ -1141,10 +1204,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let t = lastTime, let last {
             let f = DateFormatter(); f.dateFormat = "HH:mm"
             m.addItem(withTitle: "\(f.string(from: t))  \(last.summary)", action: nil, keyEquivalent: "")
-            if let chrome = chromeChoice(last) {
-                m.addItem(withTitle: "重启 Chrome（约 \(fmt(chrome.footprintBytes))）",
-                          action: #selector(menuChrome), keyEquivalent: "").target = self
-            }
             for line in detailLines(last, compact: true) {
                 m.addItem(withTitle: "    " + line, action: nil, keyEquivalent: "")
             }
@@ -1164,8 +1223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.performClick(nil)
         item.menu = nil
     }
-    @objc func menuClean() { clean(.manual) }
-    @objc func menuChrome() { clean(.explicitChrome) }
+    @objc func menuClean() { clean(.manual, completion: { [weak self] _ in self?.showMenu() }) }
     @objc func toggleAuto() {
         autoEnabled.toggle()
         _ = gate.observe(1, at: Date.timeIntervalSinceReferenceDate, enabled: false)
@@ -1189,29 +1247,6 @@ func printJSON<T: Encodable>(_ value: T) {
     }
 }
 
-let arguments = CommandLine.arguments
-if arguments.contains("--dry-run") || arguments.contains("--clean") || arguments.contains("--json") {
-    let cleaner = Cleaner()
-    if arguments.contains("--dry-run") || !arguments.contains("--clean") {
-        let plan = cleaner.plan()
-        if arguments.contains("--json") { printJSON(plan) }
-        else {
-            print("内存压力: \(plan.pressureLevel)  仅预览，不执行")
-            for warning in plan.warnings { print(warning) }
-            for item in plan.items { print(item.description) }
-            if plan.selected(.manual).isEmpty { print("没有可清理的") }
-        }
-    } else {
-        let report = cleaner.run(.manual)
-        if arguments.contains("--json") { printJSON(report) }
-        else {
-            print(report.summary)
-            for line in detailLines(report, compact: false) { print(line) }
-        }
-    }
-    exit(0)
-}
-
 // 已经有一个在跑就不再开第二个
 func alreadyRunning(_ executable: String) -> Bool {
     guard let list = allProcs() else { return true }
@@ -1227,11 +1262,40 @@ func ensureLoginItem(exe: String = Bundle.main.executablePath ?? "", home: Strin
     try? FileManager.default.createDirectory(atPath: (plist as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
     want.write(toFile: plist, atomically: true)
 }
-if let exe = Bundle.main.executablePath, alreadyRunning(exe) { exit(0) }
-ensureLoginItem()
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+@main
+enum MacCleaner {
+    static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.contains("--dry-run") || arguments.contains("--clean") || arguments.contains("--json") {
+            let cleaner = Cleaner()
+            if arguments.contains("--dry-run") || !arguments.contains("--clean") {
+                let plan = cleaner.plan()
+                if arguments.contains("--json") { printJSON(plan) }
+                else {
+                    print("内存压力: \(plan.pressureLevel)  仅预览，不执行")
+                    for warning in plan.warnings { print(warning) }
+                    for item in plan.items { print(item.description) }
+                    if plan.selected(.manual).isEmpty { print("没有可清理的") }
+                }
+            } else {
+                let report = cleaner.run(.manual)
+                if arguments.contains("--json") { printJSON(report) }
+                else {
+                    print(report.summary)
+                    for line in detailLines(report, compact: false) { print(line) }
+                }
+            }
+            exit(0)
+        }
+
+        if let exe = Bundle.main.executablePath, alreadyRunning(exe) { exit(0) }
+        ensureLoginItem()
+
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
