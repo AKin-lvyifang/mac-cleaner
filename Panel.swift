@@ -165,7 +165,9 @@ enum Copy {
     static func chrome(_ saving: ChromeSaving) -> Reason {
         let keep = "Mac Cleaner 不会结束或重启 Chrome，清理时会保留所有浏览器窗口。"
         switch saving {
-        case .maximum: return reasons["chrome"]!
+        case .maximum:   // 这是 Mac Cleaner 启动时确认的设置，之后在 Chrome 里改了不会即时反映
+            return Reason(summary: reasons["chrome"]!.summary,
+                          detail: reasons["chrome"]!.detail + "这是 Mac Cleaner 启动时确认的设置。")
         case .disabled: return Reason(summary: "内存节省未开启", detail: "可在 Chrome 设置里打开内存节省。" + keep)
         case .unknown: return Reason(summary: "", detail: keep)
         }
@@ -335,13 +337,24 @@ final class PanelModel: ObservableObject {
 
     var task: CleaningTask? { host.task }
 
+    /// 所有重读清单都走这里（打开面板、改白名单返回、点完成、未能开始后、任务结束后）。
+    /// 每次发起编号递增，只有最新一次的结果会被采用并解除禁用，过期的结果直接丢掉。
+    private(set) var loadSerial = 0
+
     func load() {
+        loadSerial += 1
+        let serial = loadSerial
         loading = true
         host.requestPreview { [weak self] plan, saving in
-            guard let self else { return }
-            self.loading = false
-            self.saving = saving
-            self.apply(plan)
+            guard let self, serial == self.loadSerial else { return }
+            // 清单到达时不播数字滚动：每次打开都按动画中间的缩放重画数字，会让系统字形缓存一直涨。
+            var quiet = Transaction()
+            quiet.disablesAnimations = true
+            withTransaction(quiet) {
+                self.loading = false
+                self.saving = saving
+                self.apply(plan)
+            }
         }
     }
 
@@ -451,6 +464,7 @@ final class PanelModel: ObservableObject {
     // 白名单：存储沿用 Whitelist.items，回到清单时按引擎重新判定。
     func addToWhitelist(_ entry: [String: String]) {
         guard let name = entry["name"], !name.isEmpty, !inWhitelist(name) else { return }
+        guard entry["match"].map({ $0.hasPrefix("/") && $0.hasSuffix(".app/") }) == true || Whitelist.validatedName(name) != nil else { return }
         Whitelist.items = Whitelist.items + [entry]
         whitelist = Whitelist.items
         whitelistChanged = true
@@ -467,23 +481,23 @@ final class PanelModel: ObservableObject {
         whitelistChanged = true
     }
 
-    /// 和引擎同一套匹配：忽略大小写，比对条目的名称和匹配串；已有 node 条目也覆盖 Vite（Vite 跑在 node 上）。
+    /// 去重只认名称完全相同（忽略大小写和首尾空白），不推断「某条已经覆盖另一条」。是否真的被保护，以引擎重读的清单为准。
     func inWhitelist(_ input: String) -> Bool {
-        whitelist.contains { entry in
-            let name = entry["name"] ?? "", match = entry["match"] ?? ""
-            return Whitelist.matches(input, name: name) || Whitelist.matches(input, name: match) ||
-                (ServiceKind(name: input) == .vite && (ServiceKind(name: name) == .node || ServiceKind(name: match) == .node))
-        }
+        whitelist.contains { Whitelist.sameName(input, $0["name"] ?? "") }
     }
 
-    /// 输入框提交：先按正在运行的应用名匹配，否则按输入的进程名或服务种类名添加。
+    /// 手输名称不合格（少于 2 个字、带 /、只有空白）时不能添加。
+    func invalidQuery(_ input: String) -> Bool {
+        !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && Whitelist.validatedName(input) == nil
+    }
+
+    /// 输入框提交：名字和正在运行的应用完全相同时保存应用路径规则，否则按引擎校验后的名称保存。
     func submitQuery() {
-        let input = query.trimmingCharacters(in: .whitespaces)
-        guard !input.isEmpty, !inWhitelist(input) else { return }
-        if let app = runningChoices().first(where: { Whitelist.matches(input, name: $0.name) }) {
+        guard let name = Whitelist.validatedName(query), !inWhitelist(name) else { return }
+        if let app = runningChoices().first(where: { Whitelist.sameName(name, $0.name) }) {
             addToWhitelist(["name": app.name, "match": app.match])
-        } else {
-            addToWhitelist(["name": input, "match": input])
+        } else if let entry = Whitelist.nameEntry(name, existing: whitelist) {
+            addToWhitelist(entry)
         }
     }
 
@@ -959,7 +973,10 @@ struct Candidates: View {
             .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Tone.line, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .padding(.horizontal, -4)
-            Text("结束后不影响项目文件，需要时可重新启动。")
+            // 只有全是开发服务（含开发工具残留）时才说不影响项目文件；混有 AI 会话、系统后台服务时说得保守些。
+            Text(model.candidates.allSatisfy { ["devServer", "orphan"].contains($0.item.category) }
+                 ? "结束后不影响项目文件，需要时可重新启动。"
+                 : "只结束选中的程序，正在运行的任务可能中断。展开每项可以看影响。")
                 .font(.system(size: 11.5)).foregroundColor(Tone.sub).padding(.top, 6)
         }
     }
@@ -1169,7 +1186,7 @@ struct Preferences: View {
                         .frame(width: 23, height: 23).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("内存紧张持续 60 秒后，只结束有连续闲置证据的进程")
+                .help("内存持续紧张 60 秒后，只会结束已确认长时间没在用的程序")
                 .accessibilityLabel("自动清理规则")
                 Spacer()
                 Button { model.page = .whitelist } label: {
@@ -1185,7 +1202,7 @@ struct Preferences: View {
                 .buttonStyle(.plain)
             }
             if model.showRule {
-                Text("内存紧张持续 60 秒后，只结束有连续闲置证据的进程。")
+                Text("内存持续紧张 60 秒后，只会结束已确认长时间没在用的程序。")
                     .font(.system(size: 12)).foregroundColor(Tone.sub).lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(EdgeInsets(top: 8, leading: 1, bottom: 2, trailing: 1))
@@ -1444,10 +1461,11 @@ struct WhitelistPage: View {
     }
 
     var addingBody: some View {
-        let input = model.query.trimmingCharacters(in: .whitespaces)
+        let input = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let choices = model.runningChoices()
-        let exact = choices.first { Whitelist.matches(input, name: $0.name) }
-        let exists = !input.isEmpty && model.inWhitelist(input)
+        let exact = choices.first { Whitelist.sameName(input, $0.name) }
+        let invalid = model.invalidQuery(model.query)
+        let exists = !invalid && !input.isEmpty && model.inWhitelist(input)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
@@ -1460,11 +1478,16 @@ struct WhitelistPage: View {
                 .frame(height: 32)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(focused ? Tone.highlight : Tone.card))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Tone.line, lineWidth: 1))
-                PrimaryButton(title: "添加", enabled: !input.isEmpty && !exists, small: true) { model.submitQuery() }
+                PrimaryButton(title: "添加", enabled: !input.isEmpty && !exists && !invalid, small: true) { model.submitQuery() }
             }
             .padding(EdgeInsets(top: 15, leading: pad, bottom: 12, trailing: pad))
-            if !input.isEmpty && exact == nil && !exists {
-                Button { model.addToWhitelist(["name": input, "match": input]) } label: {
+            if invalid {
+                Label("至少输入 2 个字，不要带 /", systemImage: "exclamationmark.circle")
+                    .font(.system(size: 12)).foregroundColor(Tone.warn)
+                    .padding(.horizontal, pad + 6).padding(.bottom, 10)
+            }
+            if !input.isEmpty && exact == nil && !exists && !invalid {
+                Button { model.submitQuery() } label: {
                     HoverRow(radius: 7) {
                         HStack(spacing: 6) {
                             Image(systemName: "command").font(.system(size: 13))
