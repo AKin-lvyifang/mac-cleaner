@@ -2,9 +2,14 @@
 # 编译通用版（Apple 芯片 + Intel）→ 打包 → 安装到 /Applications 并启动
 # ./build.sh        本机安装
 # ./build.sh --dmg  另外生成 build/MacCleaner-<版本>.dmg 用于分发
+# ./build.sh --package  只生成安装包，不改本机应用或登录项
 set -e
 cd "$(dirname "$0")"
-VERSION="1.3.0"
+if (( $# > 1 )) || [[ $# -eq 1 && "$1" != "--package" && "$1" != "--dmg" ]]; then
+  echo "用法：./build.sh [--package | --dmg]" >&2
+  exit 2
+fi
+VERSION="1.4.0"
 LABEL="io.github.maccleaner"
 STAGE="build/Mac Cleaner.app"
 APP="/Applications/Mac Cleaner.app"
@@ -40,18 +45,20 @@ cat > "$STAGE/Contents/Info.plist" <<PL
   <key>CFBundleExecutable</key><string>MacCleaner</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PL
 codesign --force -s - "$STAGE"
 
-if [[ "$1" == "--dmg" ]]; then
+if [[ "$1" == "--package" || "$1" == "--dmg" ]]; then
   rm -rf build/dmg && mkdir build/dmg
   cp -R "$STAGE" build/dmg/ && ln -s /Applications build/dmg/Applications
   rm -f "build/MacCleaner-$VERSION.dmg"
   hdiutil create -volname "Mac Cleaner" -srcfolder build/dmg -ov -format UDZO "build/MacCleaner-$VERSION.dmg" >/dev/null
   echo "已生成：build/MacCleaner-$VERSION.dmg"
+  if [[ "$1" == "--package" ]]; then exit 0; fi
 fi
 
 # 本机安装并启动（开机自启由系统在登录时拉起；App 启动时也会自己登记）
