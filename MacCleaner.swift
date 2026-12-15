@@ -372,7 +372,7 @@ struct MemoryReading: Encodable {
 struct Plan: Encodable {
     let schemaVersion = 1
     let generatedAt = Date()
-    let memory = MemoryReading()
+    var memory = MemoryReading()  // 面板验收可注入读数；生产路径一律现读
     let pressureLevel: Int
     let items: [Item]
     let warnings: [String]
@@ -845,8 +845,10 @@ final class Cleaner {
     }
 
     /// 面板传回原始清单和勾选集合。独立命令行与自动清理在拿到执行锁后自行生成清单。
+    /// onPlan 在拿到锁、定下本次清单和勾选后、执行前调用一次，面板据此显示逐项进度。
     func run(_ mode: Mode, preview: Plan? = nil, selectedIDs: Set<String>? = nil,
-             onProgress: (CleaningProgress) -> Void = { _ in }) -> Report {
+             onProgress: (CleaningProgress) -> Void = { _ in },
+             onPlan: (Plan, Set<String>) -> Void = { _, _ in }) -> Report {
         let fd = open(Bundle.main.executablePath ?? "", O_RDONLY | O_CLOEXEC)
         defer { if fd >= 0 { close(fd) } }
         guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -855,6 +857,7 @@ final class Cleaner {
         }
         let input = preview ?? plan()
         let ids = selectedIDs ?? (preview == nil ? input.selected(mode) : [])
+        onPlan(input, ids)
         return execute(input, selectedIDs: ids, mode: mode, onProgress: onProgress)
     }
 }
@@ -986,85 +989,6 @@ enum ChromePreference {
     }
 }
 
-// MARK: - 白名单窗口
-
-final class WhitelistWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
-    private var window: NSWindow?
-    private let table = NSTableView()
-
-    func show() {
-        if window == nil { build() }
-        table.reloadData()
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-    }
-
-    private func build() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 340),
-                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "白名单"; w.isReleasedWhenClosed = false; w.center()
-        let col = NSTableColumn(identifier: .init("name")); col.width = 260
-        table.addTableColumn(col); table.headerView = nil; table.rowHeight = 26
-        table.dataSource = self; table.delegate = self
-        let scroll = NSScrollView(frame: NSRect(x: 16, y: 52, width: 268, height: 272))
-        scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-
-        let add = NSPopUpButton(frame: NSRect(x: 14, y: 14, width: 48, height: 26), pullsDown: true)
-        add.addItem(withTitle: "+"); add.menu?.delegate = self
-        let del = NSButton(title: "−", target: self, action: #selector(remove))
-        del.frame = NSRect(x: 64, y: 14, width: 36, height: 26); del.bezelStyle = .rounded
-        w.contentView?.addSubview(scroll); w.contentView?.addSubview(add); w.contentView?.addSubview(del)
-        window = w
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { Whitelist.items.count }
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = NSTableCellView()
-        let label = NSTextField(labelWithString: Whitelist.items[row]["name"] ?? "")
-        label.frame = NSRect(x: 6, y: 4, width: 240, height: 18)
-        cell.addSubview(label)
-        return cell
-    }
-
-    /// 「+」展开时列出正在运行的 App，点一下就加进名单
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        while menu.items.count > 1 { menu.removeItem(at: 1) }
-        let have = Set(Whitelist.items.compactMap { $0["name"] })
-        let apps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && $0.bundleURL != nil && !have.contains($0.localizedName ?? "") }
-            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
-        for a in apps {
-            let it = NSMenuItem(title: a.localizedName ?? "?", action: #selector(addApp(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = ["name": a.localizedName ?? "?", "match": "/" + a.bundleURL!.lastPathComponent + "/"]
-            menu.addItem(it)
-        }
-        menu.addItem(.separator())
-        let other = NSMenuItem(title: "输入进程名…", action: #selector(addByName), keyEquivalent: ""); other.target = self
-        menu.addItem(other)
-    }
-
-    @objc private func addApp(_ sender: NSMenuItem) {
-        guard let e = sender.representedObject as? [String: String] else { return }
-        Whitelist.items = Whitelist.items + [e]; table.reloadData()
-    }
-    @objc private func addByName() {
-        let alert = NSAlert(); alert.messageText = "进程名"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        alert.accessoryView = field; alert.addButton(withTitle: "添加"); alert.addButton(withTitle: "取消")
-        alert.window.initialFirstResponder = field
-        let name = alert.runModal() == .alertFirstButtonReturn ? field.stringValue.trimmingCharacters(in: .whitespaces) : ""
-        guard !name.isEmpty else { return }
-        Whitelist.items = Whitelist.items + [["name": name, "match": name]]; table.reloadData()
-    }
-    @objc private func remove() {
-        let row = table.selectedRow
-        guard row >= 0 else { return }
-        var items = Whitelist.items; items.remove(at: row); Whitelist.items = items; table.reloadData()
-    }
-}
-
-
 // MARK: - 自动清理与菜单
 
 struct PressureGate {
@@ -1116,9 +1040,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let cleaner = Cleaner()
     let queue = DispatchQueue(label: "io.github.maccleaner.engine", qos: .utility)
-    let whitelist = WhitelistWindow()
+    lazy var panel = PanelController(host: self)
     var gate = PressureGate()
-    var last: Report?, lastTime: Date?
+    /// 当前或刚结束的清理。关闭面板不取消，再打开继续显示；看过结果后释放，不长期留着进程快照。
+    var task: CleaningTask?
     var clearHint: Timer?
     let chrome = ChromeMonitor(file: FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Google/Chrome/Local State"))
@@ -1134,7 +1059,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         tick()
         Timer.scheduledTimer(withTimeInterval: sampleInterval, repeats: true) { [weak self] _ in self?.tick() }
-        if CommandLine.arguments.contains("--whitelist") { whitelist.show() }
     }
 
     func tick() {
@@ -1156,7 +1080,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : img?.withSymbolConfiguration(.init(paletteColors: [level >= 4 ? .systemRed : .systemOrange]))
     }
 
-    @objc func click() { showMenu() }
+    /// 左键开关面板，右键（或按住 Control 点）只弹「退出」。
+    @objc func click() {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            panel.close()
+            item.menu = quitMenu()
+            item.button?.performClick(nil)
+            item.menu = nil
+        } else if let button = item.button {
+            panel.toggle(from: button)
+        }
+    }
+
+    func quitMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        return menu
+    }
 
     func preview(_ completion: @escaping (Plan, ChromeSaving) -> Void) {
         queue.async {
@@ -1166,69 +1107,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // 主线程只管门禁和界面。事件和完成通知按引擎发出顺序排入主队列。
+    // 主线程只管门禁、任务状态和界面。事件和完成通知按引擎发出顺序排入主队列。
     @discardableResult
     func clean(_ mode: Mode, preview: Plan? = nil, selectedIDs: Set<String>? = nil,
                onProgress: ((CleaningProgress) -> Void)? = nil, completion: ((Report) -> Void)? = nil) -> Bool {
         guard mode == .automatic || gate.beginManual() else { return false }
         clearHint?.invalidate()
+        clearHint = nil
         item.button?.title = ""
         refreshIcon()
+        let current = CleaningTask(automatic: mode == .automatic)
+        if let preview { current.planned(preview, selectedIDs ?? []) }
+        task = current
+        panel.refresh()
         queue.async {
-            let report = self.cleaner.run(mode, preview: preview, selectedIDs: selectedIDs) { event in
-                if let onProgress { DispatchQueue.main.async { onProgress(event) } }
-            }
+            let report = self.cleaner.run(mode, preview: preview, selectedIDs: selectedIDs, onProgress: { event in
+                DispatchQueue.main.async {
+                    current.apply(event)
+                    self.panel.refresh()
+                    onProgress?(event)
+                }
+            }, onPlan: { plan, ids in
+                guard preview == nil else { return }
+                DispatchQueue.main.async { current.planned(plan, ids); self.panel.refresh() }
+            })
             DispatchQueue.main.async {
                 self.gate.finish()
-                self.last = report; self.lastTime = Date()
+                current.report = report
                 self.refreshIcon()
                 if mode == .automatic { self.displayHint(report) }
+                self.panel.refresh()
                 completion?(report)
             }
         }
         return true
     }
 
+    /// 自动清完后图标旁显示 4 秒；这 4 秒内点开看到的是这次结果，过后回到普通预览。
     func displayHint(_ report: Report) {
         item.button?.title = report.availableDeltaBytes.map { ($0 < 0 ? " −" : " +") + fmt($0.magnitude) } ?? ""
         clearHint = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.item.button?.title = ""
-            self.last = nil
-            self.lastTime = nil
+            self.clearHint = nil
+            if !self.panel.isOpen, self.task?.finished == true { self.task = nil }
         }
     }
 
-    func makeMenu() -> NSMenu {
-        let m = NSMenu()
-        if let t = lastTime, let last {
-            let f = DateFormatter(); f.dateFormat = "HH:mm"
-            m.addItem(withTitle: "\(f.string(from: t))  \(last.summary)", action: nil, keyEquivalent: "")
-            for line in detailLines(last, compact: true) {
-                m.addItem(withTitle: "    " + line, action: nil, keyEquivalent: "")
-            }
-            if last.results.isEmpty { m.addItem(withTitle: "    本次没有执行清理", action: nil, keyEquivalent: "") }
-            m.addItem(.separator())
-        }
-        m.addItem(withTitle: "清理", action: #selector(menuClean), keyEquivalent: "").target = self
-        let auto = m.addItem(withTitle: "内存紧张时自动清理", action: #selector(toggleAuto), keyEquivalent: "")
-        auto.target = self; auto.state = autoEnabled ? .on : .off
-        m.addItem(withTitle: "白名单…", action: #selector(openWhitelist), keyEquivalent: "").target = self
-        m.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        return m
-    }
-
-    func showMenu() {
-        item.menu = makeMenu()
-        item.button?.performClick(nil)
-        item.menu = nil
-    }
-    @objc func menuClean() { clean(.manual, completion: { [weak self] _ in self?.showMenu() }) }
     @objc func toggleAuto() {
         autoEnabled.toggle()
         _ = gate.observe(1, at: Date.timeIntervalSinceReferenceDate, enabled: false)
     }
-    @objc func openWhitelist() { whitelist.show() }
 }
 
 // MARK: - 入口

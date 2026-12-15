@@ -1,1 +1,1470 @@
-// 原生面板在这里接入 AppDelegate 和 Cleaner。
+// 菜单栏面板：SwiftUI 写在 NSPopover 里。打开时创建，关闭后内容控制器、视图和清单快照一起释放。
+import AppKit
+import SwiftUI
+
+// MARK: - 清理任务（AppDelegate 持有，关闭面板不取消）
+
+final class CleaningTask {
+    let automatic: Bool
+    private(set) var plan: Plan?
+    private(set) var order: [String] = []
+    private(set) var current: String?
+    private(set) var outcomes: [String: Outcome] = [:]
+    var report: Report?
+    var finished: Bool { report != nil }
+
+    init(automatic: Bool) { self.automatic = automatic }
+
+    func planned(_ plan: Plan, _ ids: Set<String>) {
+        self.plan = plan
+        order = plan.items.filter { ids.contains($0.id) }.map(\.id)
+    }
+
+    func apply(_ event: CleaningProgress) {
+        switch event {
+        case .started(let id): current = id
+        case .finished(let outcome): outcomes[outcome.id] = outcome; current = nil
+        }
+    }
+}
+
+/// 面板只通过这几个入口和常驻 App 打交道，验收入口可以换成固定数据。
+protocol PanelHost: AnyObject {
+    var task: CleaningTask? { get }
+    var autoEnabled: Bool { get }
+    func setAuto(_ on: Bool)
+    func requestPreview(_ done: @escaping (Plan, ChromeSaving) -> Void)
+    func startClean(_ plan: Plan, _ ids: Set<String>) -> Bool
+    func dismissTask()
+}
+
+extension AppDelegate: PanelHost {
+    func setAuto(_ on: Bool) { if autoEnabled != on { toggleAuto() } }
+    func requestPreview(_ done: @escaping (Plan, ChromeSaving) -> Void) { preview(done) }
+    func startClean(_ plan: Plan, _ ids: Set<String>) -> Bool {
+        !ids.isEmpty && plan.warnings.isEmpty && clean(.manual, preview: plan, selectedIDs: ids)
+    }
+    func dismissTask() { if task?.finished == true { task = nil } }
+}
+
+// MARK: - 弹出面板
+
+final class PanelController: NSObject, NSPopoverDelegate {
+    private unowned let host: PanelHost
+    private(set) var popover: NSPopover?
+    private weak var model: PanelModel?
+    weak var lastContent: NSViewController?
+    weak var lastPopover: NSPopover?
+
+    init(host: PanelHost) { self.host = host }
+
+    var isOpen: Bool { popover?.isShown == true }
+
+    func toggle(from button: NSView) {
+        if isOpen { close() } else { open(from: button) }
+    }
+
+    func open(from button: NSView) {
+        guard popover == nil else { return }
+        let model = PanelModel(host: host)
+        let content = NSHostingController(rootView: PanelRoot(model: model))
+        content.sizingOptions = .preferredContentSize
+        let p = NSPopover()
+        p.behavior = .transient
+        p.animates = true
+        p.delegate = self
+        p.contentViewController = content
+        self.model = model
+        lastContent = content
+        lastPopover = p
+        popover = p
+        NSApp.activate(ignoringOtherApps: true)
+        p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func close() { popover?.performClose(nil) }
+
+    /// 引擎事件和任务状态变化后调用，面板没开时什么都不做。
+    func refresh() { model?.taskChanged() }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSPopover else { return }
+        closed.contentViewController = nil
+        closed.delegate = nil
+        if closed === popover { popover = nil }
+        // 已经看过的结果不再保留；自动清完的 4 秒提示期间除外。
+        if let delegate = host as? AppDelegate, delegate.clearHint == nil { delegate.dismissTask() }
+    }
+}
+
+// MARK: - 文案（Demo 的 reasons.json 原样移植，另补全部原因码）
+
+struct Reason { let summary: String; let detail: String }
+
+enum Copy {
+    static let reasons: [String: Reason] = [
+        // reasons.json
+        "windowServer": Reason(summary: "结束会让桌面重启，应用退出",
+                               detail: "它负责显示桌面和所有窗口。结束它会让桌面重启、所有应用退出，没保存的内容可能丢失。"),
+        "managedSoftware": Reason(summary: "公司电脑管理软件",
+                                  detail: "公司用它管理这台电脑，结束它可能影响办公和公司网络连接。"),
+        "lark": Reason(summary: "保留消息和通话", detail: "飞书和它的配套服务要保持运行，避免漏掉消息或中断通话。"),
+        "vibeBoss": Reason(summary: "任务可能还在运行", detail: "结束它可能中断正在执行的任务。用完的工具由 VibeBoss 自己关闭。"),
+        "insufficientObservation": Reason(summary: "还不能确认已闲置 1 小时",
+                                          detail: "还没看到它连续闲置满 1 小时，先保留，避免打断正在用的预览。"),
+        "whitelist": Reason(summary: "白名单", detail: "你选择了始终保留它。移出白名单后，仍会检查它是否能安全结束。"),
+        // 定稿 4：删掉「这个预览服务也已闲置」
+        "workspaceRemoved": Reason(summary: "原工作目录已删除", detail: "原来的项目目录已删除。可以结束它，不会删除项目文件。"),
+        "idle": Reason(summary: "已闲置 1 小时以上",
+                       detail: "它已经连续闲置至少 1 小时。结束会关闭本地预览，项目文件会保留，需要时可以重新启动。"),
+        "chrome": Reason(summary: "内存节省已开到最大",
+                         detail: "Chrome 会自动减少闲置标签页的内存占用，清理时会保留所有浏览器窗口。"),
+        // 补充：可执行项
+        "orphanNoConnections": Reason(summary: "启动它的程序已经关闭",
+                                      detail: "启动它的终端或程序已经关闭，它独自留在后台，也没有联网。结束后不影响项目文件，需要时可以重新运行。"),
+        "idleSession": Reason(summary: "后台会话已闲置 2 小时以上",
+                              detail: "这个独立的 AI 后台会话已经连续 2 小时没有任何活动。结束只关闭这个会话，不会删除项目文件。"),
+        "largeUserService": Reason(summary: "后台服务占用偏高",
+                                   detail: "这是照片分析、文件同步这类系统后台服务，占用超过 512 MB。结束后系统会在需要时自动重新启动它。"),
+        // 补充：保护项
+        "launchd": Reason(summary: "由系统托管", detail: "它由 macOS 负责启动和管理，结束后会被系统重新拉起，不用清理。"),
+        "rootService": Reason(summary: "系统服务", detail: "它以系统身份运行，结束可能影响电脑稳定，这里只展示占用。"),
+        "caller": Reason(summary: "清理工具本身", detail: "这是 Mac Cleaner 自己和启动它的程序，清理时会保留。"),
+        "queryFailed": Reason(summary: "暂时读不到状态", detail: "这次没能完整读取它的状态，为了安全先保留。"),
+        "parentAlive": Reason(summary: "启动它的程序还在运行", detail: "它还归启动它的程序管理，可能正在被使用，先保留。"),
+        "terminal": Reason(summary: "还连着终端窗口", detail: "它还在终端窗口里运行，可能正在被使用，先保留。"),
+        "protectedTree": Reason(summary: "带着受保护的子进程", detail: "它下面有受保护或认不出的进程，一起结束可能影响别的程序，先保留。"),
+        "systemSession": Reason(summary: "属于系统会话", detail: "它属于系统会话或归属不明，结束可能影响系统，先保留。"),
+        "connected": Reason(summary: "正在联网", detail: "它或它的子进程还有网络连接，可能正在被使用，先保留。"),
+        "unknownChild": Reason(summary: "带着子进程", detail: "它带着子进程，或者没法确认子进程的状态，先保留，避免误伤。"),
+        "tooYoung": Reason(summary: "刚启动不久", detail: "它运行的时间还不长，可能正在被使用，先保留。"),
+        "unknownDirectory": Reason(summary: "项目目录状态不明", detail: "没法确认它的项目目录还在不在，先保留。"),
+        "unknownParent": Reason(summary: "认不出是谁启动的", detail: "没法确认是哪个程序启动了它，先保留。"),
+        "sessionProtected": Reason(summary: "可能还在使用",
+                                   detail: "只结束连续闲置 2 小时、不归任何窗口管的独立后台会话，它还不满足，先保留。"),
+        "noRule": Reason(summary: "不在清理范围", detail: "Mac Cleaner 只清理开发服务和后台残留，这个应用要不要退出由你决定。"),
+    ]
+
+    /// model.js 的 explanation：白名单优先，其次 Chrome，再按闲置分类（observedIdle → idle），最后按原因码；找不到回退 skipReason。
+    static func explanation(_ item: Item, saving: ChromeSaving) -> Reason {
+        let code = item.reasonCodes.first ?? ""
+        if code != "whitelist" && item.category == "chrome" { return chrome(saving) }
+        let key = code == "whitelist" ? code : (item.classification == "idle" || code == "observedIdle") ? "idle" : code
+        if let reason = reasons[key] { return reason }
+        let fallback = item.skipReason ?? ""
+        return Reason(summary: fallback, detail: fallback)
+    }
+
+    /// Chrome 行只说已确认的事：见 PRD 的 Chrome 行表。
+    static func chrome(_ saving: ChromeSaving) -> Reason {
+        let keep = "Mac Cleaner 不会结束或重启 Chrome，清理时会保留所有浏览器窗口。"
+        switch saving {
+        case .maximum: return reasons["chrome"]!
+        case .disabled: return Reason(summary: "内存节省未开启，可在 Chrome 设置里打开", detail: keep)
+        case .waitingForExit: return Reason(summary: "退出 Chrome 后检查内存节省", detail: keep)
+        case .unknown: return Reason(summary: "", detail: keep)
+        }
+    }
+}
+
+// MARK: - 数字格式（照 model.js）
+
+enum Format {
+    static let mb = 1024.0 * 1024, gb = mb * 1024
+    static func inGB(_ n: Double) -> String { String(format: "%.1f", n / gb) }
+    static func bytes(_ n: UInt64) -> String {
+        Double(n) >= gb ? inGB(Double(n)) + " GB" : "\(Int((Double(n) / mb).rounded())) MB"
+    }
+    static func share(_ n: Double, _ total: Double) -> String {
+        guard total > 0 else { return "未知" }
+        let p = n * 100 / total
+        if p > 0 && p < 0.1 { return "<0.1%" }
+        return String(format: p > 0 && p < 1 ? "%.1f%%" : "%.0f%%", p)
+    }
+    static func totalGB(_ total: UInt64) -> String {
+        let value = Double(total) / gb
+        return value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
+    }
+}
+
+// MARK: - 行数据
+
+enum IconArt: Equatable {
+    case app(String)            // 应用包或系统应用路径
+    case image(NSImage)         // 运行中应用自带的图标
+    case language(String)       // node、vite、python：打包的彩色图
+    case generic                // 认不出的服务：统一彩色通用图标
+    case cleaner
+}
+
+struct Row: Identifiable {
+    let id: String
+    let item: Item
+    let name: String
+    let reason: Reason
+    let icon: IconArt
+}
+
+struct RowGroup: Identifiable {
+    let rows: [Row]
+    var id: String { rows[0].id }
+    var footprint: UInt64 { rows.reduce(0) { $0 + $1.item.footprintBytes } }
+}
+
+/// 显示名、图标都从清单和进程快照推出来；清单只读，不改引擎判定。
+enum Classifier {
+    static func isSystem(_ item: Item) -> Bool {
+        item.reasonCodes.contains { ["windowServer", "managedSoftware", "launchd", "rootService"].contains($0) }
+    }
+
+    static func displayName(_ item: Item, plan: Plan) -> String {
+        var name = item.name
+        if name.hasPrefix("白名单 · ") { name = String(name.dropFirst("白名单 · ".count)) }
+        if name == "当前调用链" { return "Mac Cleaner" }
+        if let kind = language(item, plan: plan) {
+            let suffix = item.category == "devServer" ? " 开发服务" : item.category == "orphan" ? " 残留进程" : ""
+            if !suffix.isEmpty { return ["node": "node", "vite": "Vite", "python": "Python"][kind]! + suffix }
+        }
+        return name
+    }
+
+    static let pythonNames: Set<String> = ["python", "python3", "Python", "uv", "uvx"]
+    static let nodeNames: Set<String> = ["node", "npx", "npm", "tsx"]
+
+    /// 开发服务的语言：进程名判断 node / Python；node 的启动参数里带 vite 时显示 Vite。
+    static func language(_ item: Item, plan: Plan) -> String? {
+        guard ["devServer", "orphan"].contains(item.category) || item.reasonCodes.first == "whitelist" else { return nil }
+        let first = item.name.replacingOccurrences(of: "白名单 · ", with: "").split(separator: " ").first.map(String.init) ?? ""
+        if first.lowercased() == "vite" { return "vite" }
+        if pythonNames.contains(first) || first.lowercased() == "python" { return "python" }
+        guard nodeNames.contains(first) else { return nil }
+        if let root = item.targets.first, plan.processes[root.pid]?.target == root,
+           arguments(root.pid).dropFirst().contains(where: { $0.lowercased().contains("vite") }) { return "vite" }
+        return "node"
+    }
+
+    static let knownApps: [String: String] = [
+        "Chrome": "/Applications/Google Chrome.app", "Google Chrome": "/Applications/Google Chrome.app",
+        "飞书": "/Applications/Lark.app", "飞书 MCP": "/Applications/Lark.app", "微信": "/Applications/WeChat.app",
+        "VibeBoss": "/Applications/VibeBoss.app", "Claude": "/Applications/Claude.app",
+        "访达": "/System/Library/CoreServices/Finder.app", "终端": "/System/Applications/Utilities/Terminal.app",
+    ]
+    static let monitor = "/System/Applications/Utilities/Activity Monitor.app"
+    static let settings = "/System/Applications/System Settings.app"
+
+    static func icon(_ item: Item, plan: Plan) -> IconArt {
+        let codes = item.reasonCodes
+        if codes.contains("windowServer") { return .app(monitor) }
+        if isSystem(item) { return .app(settings) }
+        if codes.first == "caller" { return .cleaner }
+        if let kind = language(item, plan: plan) { return .language(kind) }
+        if item.category == "aiSession" {
+            return item.name.hasPrefix("claude") && exists(knownApps["Claude"]!) ? .app(knownApps["Claude"]!) : .generic
+        }
+        // 主进程排在 targets 首位；取路径里最外层的 .app 作为应用包。
+        for target in item.targets.prefix(4) {
+            if let path = plan.processes[target.pid]?.path, let range = path.range(of: ".app/") {
+                return .app(String(path[..<range.lowerBound]) + ".app")
+            }
+        }
+        let name = displayName(item, plan: plan)
+        if let path = knownApps[name] ?? knownApps[item.name], exists(path) { return .app(path) }
+        return .generic
+    }
+
+    static func entryIcon(_ entry: [String: String], running: [NSRunningApplication]) -> IconArt {
+        let match = entry["match"] ?? "", name = entry["name"] ?? ""
+        if match.contains("."), !match.contains("/"),
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: match) { return .app(url.path) }
+        if match.hasPrefix("/"), match.hasSuffix(".app/") {
+            let bundle = String(match.dropFirst().dropLast())
+            if let app = running.first(where: { $0.bundleURL?.lastPathComponent == bundle }), let url = app.bundleURL {
+                return .app(url.path)
+            }
+            for dir in ["/Applications/", NSHomeDirectory() + "/Applications/"] where exists(dir + bundle) {
+                return .app(dir + bundle)
+            }
+        }
+        let lower = name.lowercased()
+        if lower == "vite" { return .language("vite") }
+        if pythonNames.contains(name) || lower == "python" { return .language("python") }
+        if nodeNames.contains(name) { return .language("node") }
+        if let path = knownApps[name], exists(path) { return .app(path) }
+        return .generic
+    }
+
+    static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+
+    /// 读当前用户进程的启动参数，只在打开面板时对少数开发服务调用。
+    static func arguments(_ pid: pid_t) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return [] }
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        var index = 4
+        while index < size && buffer[index] != 0 { index += 1 }   // 可执行路径
+        while index < size && buffer[index] == 0 { index += 1 }
+        var result = [String]()
+        while result.count < argc && index < size {
+            let start = index
+            while index < size && buffer[index] != 0 { index += 1 }
+            result.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+        return result
+    }
+}
+
+// MARK: - 面板状态（只活在面板打开期间）
+
+final class PanelModel: ObservableObject {
+    enum Page { case main, whitelist, adding }
+
+    let host: PanelHost
+    @Published var page = Page.main
+    @Published private(set) var plan: Plan?
+    @Published private(set) var saving = ChromeSaving.unknown
+    @Published private(set) var loading = false
+    @Published var selected = Set<String>()
+    @Published var expanded = Set<String>()
+    @Published var showAllProtected = false
+    @Published var showAllSystem = false
+    @Published var showRule = false
+    @Published var auto: Bool
+    @Published var whitelist: [[String: String]]
+    @Published var query = ""
+    @Published private(set) var revision = 0
+    private(set) var candidates: [Row] = [], protectedGroups: [RowGroup] = [], system: [Row] = []
+    private var whitelistChanged = false
+    private var shownTask: ObjectIdentifier?
+    private var icons: [String: NSImage] = [:]
+
+    init(host: PanelHost) {
+        self.host = host
+        auto = host.autoEnabled
+        whitelist = Whitelist.items
+        shownTask = host.task.map(ObjectIdentifier.init)
+        if host.task == nil { load() }
+    }
+
+    var task: CleaningTask? { host.task }
+
+    func load() {
+        loading = true
+        host.requestPreview { [weak self] plan, saving in
+            guard let self else { return }
+            self.loading = false
+            self.saving = saving
+            self.apply(plan)
+        }
+    }
+
+    func apply(_ plan: Plan) {
+        self.plan = plan
+        var rows: (candidates: [Row], protected: [Row], system: [Row]) = ([], [], [])
+        for item in plan.items {
+            let row = Row(id: item.id, item: item, name: Classifier.displayName(item, plan: plan),
+                          reason: Copy.explanation(item, saving: saving), icon: Classifier.icon(item, plan: plan))
+            if item.action == .terminate { rows.candidates.append(row) }
+            else if Classifier.isSystem(item) { rows.system.append(row) }
+            else { rows.protected.append(row) }
+        }
+        candidates = rows.candidates
+        system = rows.system.sorted {
+            ($0.item.reasonCodes.contains("windowServer") ? 0 : 1, $1.item.footprintBytes) <
+                ($1.item.reasonCodes.contains("windowServer") ? 0 : 1, $0.item.footprintBytes)
+        }
+        // 同名同原因的保护项合成一行（× n），新加进白名单的排在最前，其余按占用。
+        var groups: [[Row]] = []
+        for row in rows.protected {
+            if let i = groups.firstIndex(where: { $0[0].name == row.name && $0[0].item.skipReason == row.item.skipReason }) {
+                groups[i].append(row)
+            } else { groups.append([row]) }
+        }
+        func pinned(_ g: [Row]) -> Bool { g[0].item.reasonCodes.contains("whitelist") && g[0].name != "飞书" }
+        protectedGroups = groups.map(RowGroup.init).sorted {
+            pinned($0.rows) != pinned($1.rows) ? pinned($0.rows) : $0.footprint > $1.footprint
+        }
+        let executable = Set(candidates.map(\.id))
+        selected = plan.selected(.manual).intersection(executable)
+        revision += 1
+    }
+
+    /// 顶部读数：结果页用执行后重读的数，清理中用清理前清单的数，没有清单时现读。
+    var reading: (memory: MemoryReading, pressure: Int) {
+        if let task {
+            if let report = task.report { return (report.memory, report.pressureLevel) }
+            if let plan = task.plan { return (plan.memory, plan.pressureLevel) }
+        }
+        if let plan { return (plan.memory, plan.pressureLevel) }
+        return (MemoryReading(), currentPressure())
+    }
+
+    var protectedCount: Int { protectedGroups.reduce(0) { $0 + $1.rows.count } }
+    var chosen: Int { selected.count }
+    var canClean: Bool { chosen > 0 && plan?.warnings.isEmpty == true }
+
+    func toggle(_ id: String) {
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
+
+    func toggleAll() {
+        selected = selected.count == candidates.count ? [] : Set(candidates.map(\.id))
+    }
+
+    func toggleExpanded(_ id: String) {
+        if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+    }
+
+    func clean() {
+        guard let plan, canClean else { return }
+        if host.startClean(plan, selected) { taskChanged() }
+    }
+
+    func finish() {
+        host.dismissTask()
+        shownTask = nil
+        expanded = []
+        load()
+        revision += 1
+    }
+
+    func setAuto(_ on: Bool) {
+        host.setAuto(on)
+        auto = host.autoEnabled
+    }
+
+    func taskChanged() {
+        let current = host.task.map(ObjectIdentifier.init)
+        if current != shownTask {
+            shownTask = current
+            if current != nil { page = .main; expanded = [] }   // 自动清理开始时面板跟着切到清理中
+            else if plan == nil { load() }
+        }
+        revision += 1
+    }
+
+    // 白名单：存储沿用 Whitelist.items，回到清单时按引擎重新判定。
+    func addToWhitelist(_ entry: [String: String]) {
+        guard let name = entry["name"], !name.isEmpty, !inWhitelist(name) else { return }
+        Whitelist.items = Whitelist.items + [entry]
+        whitelist = Whitelist.items
+        whitelistChanged = true
+        query = ""
+        page = .whitelist
+    }
+
+    func removeFromWhitelist(_ entry: [String: String]) {
+        var items = Whitelist.items
+        guard let index = items.firstIndex(of: entry) else { return }
+        items.remove(at: index)
+        Whitelist.items = items
+        whitelist = Whitelist.items
+        whitelistChanged = true
+    }
+
+    func inWhitelist(_ name: String) -> Bool {
+        whitelist.contains { ($0["name"] ?? "").lowercased() == name.lowercased() }
+    }
+
+    func back() {
+        if page == .adding { page = .whitelist; query = ""; return }
+        page = .main
+        if whitelistChanged && task == nil {
+            whitelistChanged = false
+            load()
+        }
+    }
+
+    lazy var running: [NSRunningApplication] = NSWorkspace.shared.runningApplications
+        .filter { $0.activationPolicy == .regular && $0.bundleURL != nil && $0.processIdentifier != getpid() }
+        .sorted { ($0.localizedName ?? "").localizedStandardCompare($1.localizedName ?? "") == .orderedAscending }
+
+    func runningChoices() -> [(name: String, match: String, app: NSRunningApplication)] {
+        let key = query.trimmingCharacters(in: .whitespaces).lowercased()
+        var seen = Set<String>()
+        return running.compactMap { app in
+            guard let name = app.localizedName, let url = app.bundleURL, !inWhitelist(name),
+                  seen.insert(name).inserted, key.isEmpty || name.lowercased().contains(key) else { return nil }
+            return (name, "/" + url.lastPathComponent + "/", app)
+        }
+    }
+
+    func image(_ art: IconArt) -> NSImage? {
+        switch art {
+        case .app(let path):
+            if let cached = icons[path] { return cached }
+            let image = NSWorkspace.shared.icon(forFile: path)
+            icons[path] = image
+            return image
+        case .image(let image): return image
+        case .language(let name):
+            if let cached = icons[name] { return cached }
+            let image = PanelResources.image(name)
+            icons[name] = image
+            return image
+        case .generic: return nil
+        case .cleaner:
+            if let cached = icons["@cleaner"] { return cached }
+            let image = PanelResources.image("AppIcon", ext: "icns") ?? NSApp.applicationIconImage
+            icons["@cleaner"] = image
+            return image
+        }
+    }
+}
+
+/// 打包时 build.sh 把彩色图标拷进 Contents/Resources/；直接编译的验收产物从可执行文件旁边找。
+enum PanelResources {
+    static func image(_ name: String, ext: String = "png") -> NSImage? {
+        if let url = Bundle.main.url(forResource: name, withExtension: ext), let image = NSImage(contentsOf: url) { return image }
+        guard let exe = Bundle.main.executableURL?.deletingLastPathComponent() else { return nil }
+        let up = exe.deletingLastPathComponent()
+        for dir in [exe, up.appendingPathComponent("Resources"), up.appendingPathComponent("assets"),
+                    up.deletingLastPathComponent().appendingPathComponent("assets")] {
+            if let image = NSImage(contentsOf: dir.appendingPathComponent(name + "." + ext)) { return image }
+        }
+        return nil
+    }
+}
+
+// MARK: - 颜色和尺寸（取自 Demo 的 styles.css）
+
+extension Color {
+    static func dynamic(_ light: UInt32, _ dark: UInt32, _ la: CGFloat = 1, _ da: CGFloat = 1) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let v = isDark ? dark : light, a = isDark ? da : la
+            return NSColor(srgbRed: CGFloat(v >> 16 & 0xff) / 255, green: CGFloat(v >> 8 & 0xff) / 255,
+                           blue: CGFloat(v & 0xff) / 255, alpha: a)
+        })
+    }
+}
+
+enum Tone {
+    static let ink = Color.dynamic(0x19202c, 0xf4f6fb)
+    static let sub = Color.dynamic(0x425067, 0xbfc7d4)
+    static let muted = Color.dynamic(0x435167, 0xb0bacb)
+    static let soft = Color.dynamic(0x3c4d69, 0xe2eaff, 0.085, 0.095)
+    static let card = Color.dynamic(0xffffff, 0xffffff, 0.66, 0.081)
+    static let highlight = Color.dynamic(0xffffff, 0xffffff, 0.93, 0.125)
+    static let track = Color.dynamic(0x384a60, 0xb2bbd1, 0.22, 0.35)
+    static let line = Color.dynamic(0x273549, 0xdfe6f5, 0.105, 0.13)
+    static let accent = Color.dynamic(0x006bdc, 0x0076ed)
+    static let link = Color.dynamic(0x0054ab, 0x79b9ff)
+    static let warn = Color.dynamic(0x8c4100, 0xffb660)
+    static let red = Color.dynamic(0xb83036, 0xff8688)
+    static let good = Color.dynamic(0x086747, 0x72dfb1)
+    static let box = Color.dynamic(0xffffff, 0x383c45)
+
+    static func signal(_ pressure: Int) -> Color {
+        switch pressure {
+        case 1: return .dynamic(0x15916c, 0x54dca9)
+        case 2: return .dynamic(0xe28112, 0xffb94b)
+        case 4: return .dynamic(0xd53a38, 0xff817c)
+        default: return sub
+        }
+    }
+}
+
+let pad: CGFloat = 17
+let springy = Animation.spring(response: 0.3, dampingFraction: 0.82)
+
+// MARK: - 视图
+
+struct PanelRoot: View {
+    @ObservedObject var model: PanelModel
+    var maxHeight: CGFloat = min(685, (NSScreen.main?.visibleFrame.height ?? 800) - 24)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            switch model.page {
+            case .whitelist, .adding:
+                WhitelistPage(model: model, maxHeight: maxHeight)
+                    .transition(.opacity.combined(with: .offset(x: 10)))
+            case .main:
+                VStack(spacing: 0) {
+                    Header(reading: model.reading)
+                    if let task = model.task {
+                        ResultsPage(model: model, task: task, maxHeight: maxHeight - 96)
+                    } else {
+                        Checklist(model: model, maxHeight: maxHeight - 96)
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .frame(width: 366)
+        .foregroundColor(Tone.ink)
+        .font(.system(size: 13))
+        .animation(.easeOut(duration: 0.17), value: model.page)
+    }
+}
+
+struct Header: View {
+    let reading: (memory: MemoryReading, pressure: Int)
+
+    var body: some View {
+        let total = Double(reading.memory.totalBytes)
+        let available = reading.memory.availableBytes.map(Double.init)
+        let used = available.map { max(0, total - $0) }
+        let ratio = used.map { total > 0 ? min(1, $0 / total) : 0 } ?? 0
+        let signal = Tone.signal(available == nil ? 0 : reading.pressure)
+        let label = [1: "正常", 2: "紧张", 4: "严重"][reading.pressure] ?? "未知"
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                CleanerIcon().frame(width: 26, height: 26).padding(.leading, -3)
+                Text("Mac Cleaner").font(.system(size: 14, weight: .semibold)).tracking(-0.25)
+                Spacer()
+                HStack(spacing: 7) {
+                    ZStack {
+                        Circle().stroke(Tone.line, lineWidth: 2.85)
+                        Circle().trim(from: 0, to: ratio).stroke(signal, style: StrokeStyle(lineWidth: 2.85))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: 19.7, height: 19.7)
+                    .frame(width: 24, height: 24)
+                    Text(used.map { Format.share($0, total) } ?? "未知")
+                        .font(.system(size: available == nil ? 15 : 19, weight: .semibold)).tracking(-0.6)
+                        .monospacedDigit()
+                        .contentTransition(.numericText(countsDown: false))
+                }
+                .help("内存压力" + label)
+            }
+            HStack(alignment: .firstTextBaseline) {
+                (Text("已用 ").font(.system(size: 13)).foregroundColor(Tone.sub)
+                 + Text(used.map { Format.inGB($0) } ?? "未知")
+                    .font(.system(size: available == nil ? 17 : 23, weight: .semibold)).foregroundColor(Tone.ink)
+                 + Text(" / \(Format.totalGB(reading.memory.totalBytes)) GB").font(.system(size: 13)).foregroundColor(Tone.sub))
+                    .monospacedDigit()
+                    .contentTransition(.numericText(countsDown: false))
+                Spacer()
+                Text("可用 " + (available.map { Format.inGB($0) + " GB" } ?? "未知"))
+                    .font(.system(size: 12)).foregroundColor(Tone.sub).monospacedDigit()
+                    .contentTransition(.numericText(countsDown: false))
+            }
+            .padding(.vertical, 7)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Tone.line)
+                    Capsule().fill(signal).frame(width: g.size.width * ratio)
+                }
+            }
+            .frame(height: 6)
+        }
+        .padding(.horizontal, pad)
+        .padding(.top, 13)
+        .padding(.bottom, 14)
+        .animation(.easeOut(duration: 0.38), value: ratio)
+        .overlay(alignment: .bottom) { Rectangle().fill(Tone.line).frame(height: 1) }
+    }
+}
+
+struct CleanerIcon: View {
+    var body: some View {
+        if let image = PanelResources.image("AppIcon", ext: "icns") ?? NSApp?.applicationIconImage {
+            Image(nsImage: image).resizable().interpolation(.high)
+        } else { GenericIcon() }
+    }
+}
+
+/// 每一行的彩色图标：应用真实图标、开发服务的语言图标、认不出时的统一彩色图标。
+struct RowIcon: View {
+    let art: IconArt
+    let image: NSImage?
+    var size: CGFloat = 32
+
+    var body: some View {
+        Group {
+            switch art {
+            case .language:
+                ZStack {
+                    RoundedRectangle(cornerRadius: size * 7 / 32, style: .continuous).fill(Color.white)
+                        .frame(width: size * 26 / 32, height: size * 26 / 32)
+                        .shadow(color: Color(.sRGB, red: 0.055, green: 0.153, blue: 0.263, opacity: 0.11), radius: 0.5)
+                    if let image { Image(nsImage: image).resizable().interpolation(.high).frame(width: size * 20 / 32, height: size * 20 / 32) }
+                }
+            case .generic:
+                GenericIcon().padding(size * 3 / 32)
+            default:
+                if let image { Image(nsImage: image).resizable().interpolation(.high) } else { GenericIcon().padding(size * 3 / 32) }
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct GenericIcon: View {
+    var body: some View {
+        GeometryReader { g in
+            ZStack {
+                RoundedRectangle(cornerRadius: g.size.width * 0.24, style: .continuous)
+                    .fill(LinearGradient(colors: [Color(red: 0.18, green: 0.80, blue: 0.72), Color(red: 0.16, green: 0.45, blue: 0.95)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: g.size.width * 0.46, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+        }
+    }
+}
+
+struct Usage: View {
+    let value: UInt64
+    let total: UInt64
+    var bar = true
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            (Text(Format.bytes(value)).foregroundColor(Tone.ink).fontWeight(.medium)
+             + Text(" · " + Format.share(Double(value), Double(total))).foregroundColor(Tone.sub))
+                .font(.system(size: bar ? 12 : 11.5)).monospacedDigit().lineLimit(1)
+            if bar {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Tone.line)
+                    Capsule().fill(Tone.sub.opacity(0.76))
+                        .frame(width: max(1, 84 * min(1, Double(value) / Double(max(total, 1)))))
+                }
+                .frame(width: 84, height: 2.5)
+            }
+        }
+        .fixedSize()
+        .help("占整机内存的 " + Format.share(Double(value), Double(total)))
+    }
+}
+
+struct Chevron: View {
+    let open: Bool
+    var body: some View {
+        Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold))
+            .foregroundColor(Tone.muted)
+            .rotationEffect(.degrees(open ? 90 : 0))
+    }
+}
+
+struct SectionHeading<Trailing: View>: View {
+    let symbol: String
+    let tint: Color
+    let title: String
+    let count: Int
+    var titleColor: Color = Tone.ink
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium)).foregroundColor(tint).frame(width: 16)
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(titleColor)
+            Text("\(count)").font(.system(size: 12)).foregroundColor(Tone.muted).monospacedDigit()
+            Spacer(minLength: 4)
+            trailing
+        }
+        .frame(minHeight: 29)
+    }
+}
+
+struct Tick: View {
+    let on: Bool
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5, style: .continuous).fill(on ? Tone.accent : Tone.box)
+            RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(on ? Tone.accent : Tone.track, lineWidth: 1)
+            Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy)).foregroundColor(.white)
+                .scaleEffect(on ? 1 : 0.4).opacity(on ? 1 : 0)
+        }
+        .frame(width: 16, height: 16)
+    }
+}
+
+struct Switch: View {
+    let on: Bool
+    var body: some View {
+        ZStack(alignment: on ? .trailing : .leading) {
+            Capsule().fill(on ? Tone.accent : Tone.track)
+            Circle().fill(Color.white).frame(width: 14, height: 14)
+                .shadow(color: Color(.sRGB, red: 0.08, green: 0.17, blue: 0.26, opacity: 0.19), radius: 1.5, y: 1)
+                .padding(2)
+        }
+        .frame(width: 30, height: 18)
+    }
+}
+
+struct PrimaryButton: View {
+    let title: String
+    var symbol: String?
+    var enabled = true
+    var small = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                if let symbol { Image(systemName: symbol).font(.system(size: small ? 12 : 14, weight: .semibold)) }
+                Text(title).font(.system(size: small ? 12.5 : 13.5, weight: .semibold))
+            }
+            .frame(maxWidth: small ? nil : .infinity, minHeight: small ? 31 : 36)
+            .padding(.horizontal, 12)
+            .foregroundColor(enabled ? .white : Tone.muted)
+            .background(RoundedRectangle(cornerRadius: small ? 8 : 10, style: .continuous).fill(enabled ? Tone.accent : Tone.soft))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!enabled)
+    }
+}
+
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(configuration.isPressed ? 0.987 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+struct HoverRow<Content: View>: View {
+    var radius: CGFloat = 9
+    var color = Tone.soft
+    @ViewBuilder var content: Content
+    @State private var hover = false
+    var body: some View {
+        content
+            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(hover ? color : .clear))
+            .onHover { hover = $0 }
+    }
+}
+
+/// 内容高度跟着行数走，超过面板可用高度时才滚动。
+struct FitScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder var content: Content
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        ScrollView(.vertical) {
+            content.background(GeometryReader { g in
+                Color.clear.preference(key: HeightKey.self, value: g.size.height)
+            })
+        }
+        .scrollIndicators(.automatic)
+        .frame(height: min(max(height, 1), max(maxHeight, 120)))
+        .onPreferenceChange(HeightKey.self) { height = $0 }
+    }
+}
+
+struct HeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+// MARK: 预览页
+
+struct Checklist: View {
+    @ObservedObject var model: PanelModel
+    let maxHeight: CGFloat
+
+    var body: some View {
+        let total = model.reading.memory.totalBytes
+        let hasItems = !model.candidates.isEmpty
+        // 照 Demo：先给可清理组和两个保护组的标题留位，剩下的高度按行数分给受保护和系统关键。
+        let fixed = (hasItems ? 120 + 59 + 46 * CGFloat(model.candidates.count) : 92) + 86
+        let room = max(0, Int((maxHeight - fixed) / 42))
+        let critical = room >= 6 ? 3 : room >= 2 ? 1 : 0
+        VStack(spacing: 0) {
+            FitScroll(maxHeight: maxHeight - (hasItems ? 116 : 64)) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if model.plan == nil {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在读取清单").font(.system(size: 12)).foregroundColor(Tone.sub)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 64)
+                    } else {
+                        ForEach(model.plan?.warnings ?? [], id: \.self) { warning in
+                            Label(warning, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 12)).foregroundColor(Tone.warn).padding(.vertical, 6)
+                        }
+                        if hasItems { Candidates(model: model, total: total) } else {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle").font(.system(size: 13, weight: .medium))
+                                Text("暂时没有可清理项").font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundColor(Tone.good).frame(minHeight: 32).padding(.top, 2)
+                        }
+                        ProtectedSection(model: model, total: total, limit: max(1, min(3, room - critical)))
+                            .padding(.top, hasItems ? 8 : 4)
+                        SystemSection(model: model, total: total, limit: max(1, critical)).padding(.top, 8)
+                    }
+                }
+                .padding(.horizontal, pad)
+                .padding(.top, 5)
+                .padding(.bottom, 3)
+            }
+            VStack(spacing: 0) {
+                if hasItems {
+                    PrimaryButton(title: model.chosen > 0 ? "结束 \(model.chosen) 项" : "请选择要清理的项目",
+                                  symbol: model.chosen > 0 ? "checklist" : nil, enabled: model.canClean) { model.clean() }
+                }
+                Preferences(model: model).padding(.top, hasItems ? 10 : 0)
+            }
+            .padding(.horizontal, pad)
+            .padding(.top, 9)
+            .padding(.bottom, 13)
+        }
+    }
+}
+
+struct Candidates: View {
+    @ObservedObject var model: PanelModel
+    let total: UInt64
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHeading(symbol: "checkmark.circle", tint: Tone.good, title: "可清理", count: model.candidates.count) {
+                if model.candidates.count > 1 {
+                    Button(model.chosen == model.candidates.count ? "取消全选" : "全选") {
+                        withAnimation(springy) { model.toggleAll() }
+                    }
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundColor(Tone.link)
+                } else {
+                    Text("当前占用").font(.system(size: 12)).foregroundColor(Tone.muted)
+                }
+            }
+            .padding(.bottom, 4)
+            VStack(spacing: 0) {
+                ForEach(Array(model.candidates.enumerated()), id: \.element.id) { index, row in
+                    if index > 0 { Rectangle().fill(Tone.line).frame(height: 1) }
+                    ActionRow(model: model, row: row, total: total)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Tone.card))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Tone.line, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .padding(.horizontal, -4)
+            Text("结束后不影响项目文件，需要时可重新启动。")
+                .font(.system(size: 11.5)).foregroundColor(Tone.sub).padding(.top, 6)
+        }
+    }
+}
+
+struct ActionRow: View {
+    @ObservedObject var model: PanelModel
+    let row: Row
+    let total: UInt64
+
+    var body: some View {
+        let open = model.expanded.contains(row.id)
+        VStack(alignment: .leading, spacing: 0) {
+            HoverRow(radius: 0, color: Tone.highlight) {
+                HStack(spacing: 0) {
+                    Button { withAnimation(springy) { model.toggle(row.id) } } label: {
+                        HStack(spacing: 6) {
+                            Tick(on: model.selected.contains(row.id))
+                            RowIcon(art: row.icon, image: model.image(row.icon), size: 29)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(row.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                if !row.reason.summary.isEmpty {
+                                    Text(row.reason.summary).font(.system(size: 11.5)).foregroundColor(Tone.sub).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            Usage(value: row.item.footprintBytes, total: total)
+                        }
+                        .padding(.leading, 10)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: 45)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(row.name)
+                    Button { withAnimation(springy) { model.toggleExpanded(row.id) } } label: {
+                        Chevron(open: open).frame(width: 25).frame(maxHeight: .infinity).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(row.name + "的清理影响")
+                }
+            }
+            if open {
+                Text(row.reason.detail).font(.system(size: 11.5)).foregroundColor(Tone.sub).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(EdgeInsets(top: 4, leading: 12, bottom: 8, trailing: 8))
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .clipped()
+    }
+}
+
+struct ProtectedRow: View {
+    @ObservedObject var model: PanelModel
+    let rows: [Row]
+    let total: UInt64
+    var critical = false
+
+    var body: some View {
+        let row = rows[0], multi = rows.count > 1
+        let open = model.expanded.contains(row.id)
+        let summary = row.name == row.item.skipReason || row.reason.summary == row.name ? "" : row.reason.summary
+        VStack(alignment: .leading, spacing: 0) {
+            Button { withAnimation(springy) { model.toggleExpanded(row.id) } } label: {
+                HoverRow {
+                    HStack(spacing: 7) {
+                        RowIcon(art: row.icon, image: model.image(row.icon)).padding(.leading, -2)
+                        VStack(alignment: .leading, spacing: 1) {
+                            (Text(row.name).font(.system(size: 13, weight: .medium))
+                             + Text(multi ? " × \(rows.count)" : row.item.category == "chrome" ? " · \(row.item.targets.count) 个进程" : "")
+                                .font(.system(size: 12)).foregroundColor(Tone.muted))
+                                .lineLimit(1)
+                            if !summary.isEmpty {
+                                Text(summary).font(.system(size: 11.5)).foregroundColor(Tone.muted).lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 6)
+                        Usage(value: rows.reduce(0) { $0 + $1.item.footprintBytes }, total: total)
+                        Chevron(open: open)
+                    }
+                    .padding(.vertical, 3)
+                    .frame(minHeight: 42)
+                    .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            if open {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(row.reason.detail).font(.system(size: 11.5)).lineSpacing(3)
+                        .foregroundColor(critical ? Tone.warn : Tone.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(EdgeInsets(top: 4, leading: 37, bottom: 8, trailing: 8))
+                    if multi {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, each in
+                            HStack {
+                                Text("\(row.name) \(index + 1)")
+                                Spacer()
+                                Usage(value: each.item.footprintBytes, total: total, bar: false)
+                            }
+                            .font(.system(size: 12)).foregroundColor(Tone.muted)
+                            .frame(minHeight: 27).padding(.leading, 38)
+                        }
+                        .padding(.bottom, 6)
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .clipped()
+    }
+}
+
+struct ProtectedSection: View {
+    @ObservedObject var model: PanelModel
+    let total: UInt64
+    var limit = 3
+
+    var body: some View {
+        let groups = model.protectedGroups
+        let pinned = groups.filter { $0.rows[0].item.reasonCodes.contains("whitelist") && $0.rows[0].name != "飞书" }.count
+        let show = max(limit, pinned)
+        if !groups.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Rectangle().fill(Tone.line).frame(height: 1).padding(.bottom, 5)
+                SectionHeading(symbol: "checkmark.shield", tint: Tone.link, title: "受保护", count: model.protectedCount) {
+                    if groups.count > show {
+                        Button { withAnimation(springy) { model.showAllProtected.toggle() } } label: {
+                            HStack(spacing: 2) {
+                                Text(model.showAllProtected ? "收起" : "查看全部")
+                                Chevron(open: model.showAllProtected)
+                            }
+                            .font(.system(size: 12)).foregroundColor(Tone.sub)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.bottom, 4)
+                ForEach(groups.prefix(model.showAllProtected ? groups.count : show)) { group in
+                    ProtectedRow(model: model, rows: group.rows, total: total)
+                }
+            }
+        }
+    }
+}
+
+struct SystemSection: View {
+    @ObservedObject var model: PanelModel
+    let total: UInt64
+    var limit = 3
+
+    var body: some View {
+        let rows = model.system
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Rectangle().fill(Tone.line).frame(height: 1).padding(.bottom, 5)
+                let heading = SectionHeading(symbol: "lock", tint: Tone.warn, title: "系统关键", count: rows.count,
+                                             titleColor: Tone.warn) {
+                    HStack(spacing: 4) {
+                        Text("不能清理").font(.system(size: 12, weight: .medium)).foregroundColor(Tone.warn)
+                        if rows.count > limit { Chevron(open: model.showAllSystem) }
+                    }
+                }
+                if rows.count > limit {
+                    Button { withAnimation(springy) { model.showAllSystem.toggle() } } label: {
+                        heading.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("系统关键，不能清理")
+                } else { heading }
+                ForEach(rows.prefix(model.showAllSystem ? rows.count : limit)) { row in
+                    ProtectedRow(model: model, rows: [row], total: total, critical: true)
+                }
+            }
+            .padding(.top, 0)
+        }
+    }
+}
+
+struct Preferences: View {
+    @ObservedObject var model: PanelModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle().fill(Tone.line).frame(height: 1).padding(.bottom, 8)
+            HStack(spacing: 7) {
+                Button { withAnimation(springy) { model.setAuto(!model.auto) } } label: {
+                    HStack(spacing: 7) {
+                        Switch(on: model.auto)
+                        Text("自动清理").font(.system(size: 12.5))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("自动清理")
+                .accessibilityValue(model.auto ? "开" : "关")
+                Button { withAnimation(springy) { model.showRule.toggle() } } label: {
+                    Image(systemName: "info.circle").font(.system(size: 12.5)).foregroundColor(Tone.sub)
+                        .frame(width: 23, height: 23).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("内存紧张持续 60 秒后，只结束有连续闲置证据的进程")
+                .accessibilityLabel("自动清理规则")
+                Spacer()
+                Button { model.page = .whitelist } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "shield").font(.system(size: 12)).foregroundColor(Tone.sub)
+                        Text("白名单").font(.system(size: 12.5))
+                        Text("\(model.whitelist.count)").font(.system(size: 12)).foregroundColor(Tone.muted).monospacedDigit()
+                        Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold)).foregroundColor(Tone.muted)
+                    }
+                    .padding(.vertical, 5).padding(.leading, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            if model.showRule {
+                Text("内存紧张持续 60 秒后，只结束有连续闲置证据的进程。")
+                    .font(.system(size: 12)).foregroundColor(Tone.sub).lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(EdgeInsets(top: 8, leading: 1, bottom: 2, trailing: 1))
+                    .transition(.opacity)
+            }
+        }
+        .padding(.bottom, -4)
+    }
+}
+
+// MARK: 清理中 / 结果页
+
+struct ResultsPage: View {
+    @ObservedObject var model: PanelModel
+    let task: CleaningTask
+    let maxHeight: CGFloat
+
+    var body: some View {
+        let order = task.order
+        let done = order.filter { task.outcomes[$0] != nil }.count
+        let items = Dictionary((task.plan?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let total = task.plan?.memory.totalBytes ?? model.reading.memory.totalBytes
+        let succeeded = order.filter { task.outcomes[$0]?.status == "terminated" }.count
+        let warnings = task.report?.plan.warnings ?? []
+        VStack(spacing: 0) {
+            FitScroll(maxHeight: maxHeight - (task.finished ? 64 : 0)) {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(spacing: 3) {
+                        if task.finished {
+                            Text("可用内存变化").font(.system(size: 12)).foregroundColor(Tone.sub)
+                            Delta(value: task.report?.availableDeltaBytes)
+                        } else {
+                            HStack {
+                                Text(task.automatic ? "正在自动清理" : "正在清理").font(.system(size: 13, weight: .medium))
+                                Spacer()
+                                if !order.isEmpty { Text("\(done) / \(order.count)").font(.system(size: 13)).monospacedDigit() }
+                            }
+                            .padding(.bottom, 9)
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Tone.soft)
+                                    Capsule().fill(Tone.accent)
+                                        .frame(width: order.isEmpty ? 0 : g.size.width * CGFloat(done) / CGFloat(order.count))
+                                }
+                            }
+                            .frame(height: 6)
+                            .animation(.easeOut(duration: 0.3), value: done)
+                            .padding(.vertical, 5)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .overlay(alignment: .bottom) { Rectangle().fill(Tone.line).frame(height: 1) }
+                    .padding(.bottom, 9)
+                    if task.finished {
+                        HStack {
+                            Text(task.automatic ? "自动清理结果" : "清理结果").font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Text("成功 \(succeeded) 项" + (order.count > succeeded ? " · 未处理 \(order.count - succeeded) 项" : ""))
+                                .font(.system(size: 12)).foregroundColor(Tone.muted).monospacedDigit()
+                        }
+                        .frame(minHeight: 29).padding(.bottom, 4)
+                    }
+                    ForEach(warnings, id: \.self) { warning in
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 12)).foregroundColor(Tone.warn).padding(.vertical, 4)
+                    }
+                    if order.isEmpty && task.plan != nil && warnings.isEmpty {
+                        Text("没有符合条件的服务。").font(.system(size: 12)).foregroundColor(Tone.sub).padding(.vertical, 6)
+                    }
+                    ForEach(order, id: \.self) { id in
+                        if let item = items[id], let plan = task.plan {
+                            OutcomeRow(model: model, item: item, plan: plan, outcome: task.outcomes[id],
+                                       current: task.current == id, total: total)
+                        }
+                    }
+                }
+                .padding(.horizontal, pad)
+                .padding(.bottom, 10)
+            }
+            if task.finished {
+                PrimaryButton(title: "完成") { model.finish() }
+                    .padding(.horizontal, pad).padding(.top, 5).padding(.bottom, 15)
+            }
+        }
+    }
+}
+
+struct Delta: View {
+    let value: Int64?
+    @State private var shown: Double = 0
+
+    var body: some View {
+        if let value {
+            let gb = (Double(value.magnitude) / Format.gb * 10).rounded() / 10
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(value == 0 || gb == 0 ? "" : value > 0 ? "+" : "−")
+                Text(String(format: "%.1f", shown)).contentTransition(.numericText(countsDown: false))
+                Text("GB").font(.system(size: 17, weight: .semibold)).padding(.leading, 5)
+            }
+            .font(.system(size: 33, weight: .semibold)).tracking(-1.3).monospacedDigit()
+            .foregroundColor(value > 0 && gb > 0 ? Tone.good : Tone.ink)
+            .onAppear { withAnimation(.easeOut(duration: 0.38)) { shown = gb } }
+        } else {
+            Text("未知").font(.system(size: 24, weight: .semibold))
+        }
+    }
+}
+
+struct OutcomeRow: View {
+    @ObservedObject var model: PanelModel
+    let item: Item
+    let plan: Plan
+    let outcome: Outcome?
+    let current: Bool
+    let total: UInt64
+
+    var body: some View {
+        let status = outcome?.status ?? (current ? "current" : "waiting")
+        let (text, symbol, color): (String, String, Color) = {
+            switch status {
+            case "terminated": return ("已结束", "checkmark.circle", Tone.good)
+            case "failed": return ("未完成", "xmark.circle", Tone.red)
+            case "skipped": return ("已跳过", "minus.circle", Tone.warn)
+            case "current": return ("处理中", "", Tone.link)
+            default: return ("等待中", "clock", Tone.muted)
+            }
+        }()
+        let art = Classifier.icon(item, plan: plan)
+        HStack(spacing: 7) {
+            RowIcon(art: art, image: model.image(art))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(Classifier.displayName(item, plan: plan)).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Usage(value: item.footprintBytes, total: total, bar: false)
+                if let detail = outcome?.detail, detail != text {
+                    Text(detail).font(.system(size: 11.5)).foregroundColor(Tone.warn).lineLimit(2)
+                }
+            }
+            Spacer(minLength: 6)
+            HStack(spacing: 4) {
+                if status == "current" { Spinner() } else { Image(systemName: symbol).font(.system(size: 12, weight: .medium)) }
+                Text(text).font(.system(size: 12))
+            }
+            .foregroundColor(color)
+        }
+        .padding(.vertical, 7)
+        .frame(minHeight: 49)
+        .animation(springy, value: status)
+    }
+}
+
+struct Spinner: View {
+    @State private var turning = false
+    var body: some View {
+        Circle().trim(from: 0, to: 0.72).stroke(style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            .frame(width: 11, height: 11)
+            .rotationEffect(.degrees(turning ? 360 : 0))
+            .animation(.linear(duration: 1.15).repeatForever(autoreverses: false), value: turning)
+            .onAppear { turning = true }
+            .padding(1.5)
+    }
+}
+
+// MARK: 白名单
+
+struct WhitelistPage: View {
+    @ObservedObject var model: PanelModel
+    let maxHeight: CGFloat
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let adding = model.page == .adding
+        VStack(spacing: 0) {
+            ZStack {
+                Text(adding ? "添加到白名单" : "白名单").font(.system(size: 14, weight: .semibold))
+                HStack {
+                    Button { withAnimation(.easeOut(duration: 0.17)) { model.back() } } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 15, weight: .medium))
+                            .frame(width: 26, height: 26).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
+                    .padding(.leading, -5)
+                    Spacer()
+                }
+            }
+            .frame(height: 50)
+            .padding(.horizontal, pad)
+            .overlay(alignment: .bottom) { Rectangle().fill(Tone.line).frame(height: 1) }
+            if adding { addingBody } else { listBody }
+        }
+    }
+
+    var listBody: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield").foregroundColor(Tone.good)
+                Text("清理时始终保护这些应用和进程")
+            }
+            .font(.system(size: 12)).foregroundColor(Tone.sub)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(EdgeInsets(top: 14, leading: pad, bottom: 7, trailing: pad))
+            FitScroll(maxHeight: maxHeight - 190) {
+                VStack(spacing: 0) {
+                    if model.whitelist.isEmpty {
+                        Text("白名单为空").font(.system(size: 12)).foregroundColor(Tone.sub).frame(maxWidth: .infinity, minHeight: 80)
+                    }
+                    ForEach(Array(model.whitelist.enumerated()), id: \.offset) { index, entry in
+                        let art = Classifier.entryIcon(entry, running: model.running)
+                        HStack(spacing: 7) {
+                            RowIcon(art: art, image: model.image(art))
+                            Text(entry["name"] ?? "").lineLimit(1).truncationMode(.tail)
+                            Spacer()
+                            Button { withAnimation(springy) { model.removeFromWhitelist(entry) } } label: {
+                                Image(systemName: "minus.circle").font(.system(size: 14)).foregroundColor(Tone.muted)
+                                    .frame(width: 26, height: 26).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("移除 " + (entry["name"] ?? ""))
+                            .accessibilityLabel("移除 " + (entry["name"] ?? ""))
+                        }
+                        .frame(minHeight: 46)
+                        .overlay(alignment: .top) {
+                            if index > 0 { Rectangle().fill(Tone.line).frame(height: 1).padding(.leading, 39).padding(.trailing, 2) }
+                        }
+                        .transition(.opacity.combined(with: .offset(y: 4)))
+                    }
+                }
+                .padding(.horizontal, pad).padding(.bottom, 6)
+            }
+            PrimaryButton(title: "添加白名单", symbol: "plus") { model.page = .adding }
+                .padding(EdgeInsets(top: 14, leading: pad, bottom: 15, trailing: pad))
+        }
+    }
+
+    var addingBody: some View {
+        let input = model.query.trimmingCharacters(in: .whitespaces)
+        let choices = model.runningChoices()
+        let exact = choices.first { $0.name.lowercased() == input.lowercased() }
+        let exists = !input.isEmpty && model.inWhitelist(input)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundColor(Tone.muted)
+                    TextField("查找应用或输入进程名", text: $model.query)
+                        .textFieldStyle(.plain).font(.system(size: 13)).focused($focused)
+                        .onSubmit { submit(input, exact: exact) }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(focused ? Tone.highlight : Tone.card))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Tone.line, lineWidth: 1))
+                PrimaryButton(title: "添加", enabled: !input.isEmpty && !exists, small: true) { submit(input, exact: exact) }
+            }
+            .padding(EdgeInsets(top: 15, leading: pad, bottom: 12, trailing: pad))
+            if !input.isEmpty && exact == nil && !exists {
+                Button { model.addToWhitelist(["name": input, "match": input]) } label: {
+                    HoverRow(radius: 7) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "command").font(.system(size: 13))
+                            Text("添加进程 “\(input)”").lineLimit(1)
+                            Spacer()
+                            Image(systemName: "plus").font(.system(size: 13))
+                        }
+                        .foregroundColor(Tone.link).padding(.horizontal, 6).padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, pad).padding(.bottom, 10)
+            }
+            if exists {
+                Label("已在白名单中", systemImage: "checkmark").font(.system(size: 12)).foregroundColor(Tone.sub)
+                    .padding(.horizontal, pad + 6).padding(.bottom, 10)
+            }
+            FitScroll(maxHeight: maxHeight - 160) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !choices.isEmpty {
+                        Text("正在运行的应用").font(.system(size: 13, weight: .semibold)).frame(minHeight: 29)
+                    }
+                    ForEach(choices, id: \.name) { choice in
+                        Button { model.addToWhitelist(["name": choice.name, "match": choice.match]) } label: {
+                            HoverRow {
+                                HStack(spacing: 7) {
+                                    RowIcon(art: .image(choice.app.icon ?? NSImage()), image: choice.app.icon)
+                                    Text(choice.name).lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "plus").font(.system(size: 13)).foregroundColor(Tone.link)
+                                }
+                                .padding(EdgeInsets(top: 5, leading: 5, bottom: 5, trailing: 8))
+                                .frame(minHeight: 46)
+                                .contentShape(Rectangle())
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, -5)
+                        .accessibilityLabel("添加 " + choice.name)
+                    }
+                }
+                .padding(.horizontal, pad).padding(.bottom, 6)
+            }
+        }
+        .onAppear { DispatchQueue.main.async { focused = true } }
+    }
+
+    func submit(_ input: String, exact: (name: String, match: String, app: NSRunningApplication)?) {
+        guard !input.isEmpty, !model.inWhitelist(input) else { return }
+        model.addToWhitelist(exact.map { ["name": $0.name, "match": $0.match] } ?? ["name": input, "match": input])
+    }
+}
