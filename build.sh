@@ -29,7 +29,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp build/MacCleaner "$STAGE/Contents/MacOS/MacCleaner"
 cp build/AppIcon.icns "$STAGE/Contents/Resources/"
-cp assets/*.png "$STAGE/Contents/Resources/"   # 面板里开发服务的彩色图标
+cp assets/*.png assets/THIRD-PARTY-NOTICES.md "$STAGE/Contents/Resources/"
 cat > "$STAGE/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
