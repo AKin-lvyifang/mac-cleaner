@@ -56,7 +56,12 @@ fi
 
 # 本机安装并启动（开机自启由系统在登录时拉起；App 启动时也会自己登记）
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-pkill -x MacCleaner 2>/dev/null || true
+# comm 是可执行文件路径，按整行路径匹配，避免退出同名的开发版或测试版。
+ps -ww -U "$(id -u)" -o pid=,comm= | while read -r pid executable; do
+  if [[ "$executable" == "$APP/Contents/MacOS/MacCleaner" ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+done
 rm -rf "$APP" && cp -R "$STAGE" "$APP"
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
