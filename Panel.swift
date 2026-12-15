@@ -167,7 +167,6 @@ enum Copy {
         switch saving {
         case .maximum: return reasons["chrome"]!
         case .disabled: return Reason(summary: "内存节省未开启", detail: "可在 Chrome 设置里打开内存节省。" + keep)
-        case .waitingForExit: return Reason(summary: "退出 Chrome 后检查内存节省", detail: keep)
         case .unknown: return Reason(summary: "", detail: keep)
         }
     }
