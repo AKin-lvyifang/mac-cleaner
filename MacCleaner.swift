@@ -602,30 +602,68 @@ struct Report: Encodable {
     }
 }
 
-struct RunningApp {
+struct RunningApp: Equatable {
     let pid: pid_t, id: String, path: String, name: String, executable: String
     let policy: NSApplication.ActivationPolicy
+    let backgroundInputMethod: Bool
+
+    init(pid: pid_t, id: String, path: String, name: String, executable: String,
+         policy: NSApplication.ActivationPolicy,
+         readInfo: (String) -> [String: Any]? = { NSDictionary(contentsOfFile: $0) as? [String: Any] }) {
+        self.pid = pid; self.id = id; self.path = path; self.name = name
+        self.executable = executable; self.policy = policy
+        // 仅这两个目录的直属、第三方纯后台输入法可以按外层应用登记。每次复查都重读包声明。
+        if policy == .prohibited, !id.isEmpty, !id.hasPrefix("com.apple."),
+           path.hasSuffix(".app/"), !path.dropLast().contains(".app/"),
+           ["/Library/Input Methods", NSHomeDirectory() + "/Library/Input Methods"].contains(
+               URL(fileURLWithPath: path).deletingLastPathComponent().path),
+           let info = readInfo(path + "Contents/Info.plist"), info["CFBundleIdentifier"] as? String == id,
+           let binary = info["CFBundleExecutable"] as? String, !binary.isEmpty, !binary.contains("/"),
+           executable == path + "Contents/MacOS/" + binary,
+           let connection = info["InputMethodConnectionName"] as? String, !connection.isEmpty {
+            backgroundInputMethod = true
+        } else { backgroundInputMethod = false }
+    }
+
+    init?(_ app: NSRunningApplication) {
+        guard let url = app.bundleURL else { return nil }
+        self.init(pid: app.processIdentifier, id: app.bundleIdentifier ?? "", path: url.path + "/",
+                  name: app.localizedName ?? "", executable: app.executableURL?.path ?? "", policy: app.activationPolicy)
+    }
+
+    // Safari 的登记路径和内核路径可能分别指向应用程序目录中的链接和系统签名副本。
+    private func isSafari(_ p: Proc) -> Bool {
+        guard id == "com.apple.Safari", policy == .regular, executable == path + "Contents/MacOS/Safari" else { return false }
+        let paths = ["/Applications/Safari.app/", "/System/Applications/Safari.app/",
+                     "/System/Cryptexes/App/System/Applications/Safari.app/",
+                     "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/"]
+        return paths.contains(path) && paths.contains { p.path == $0 + "Contents/MacOS/Safari" }
+    }
 
     // 更新后的应用可能继续从系统的签名副本运行。只认工作区登记的同一 PID 和完整包内路径。
     func owns(_ p: Proc) -> Bool {
         guard p.pid == pid, p.identified, !id.isEmpty, path.hasSuffix(".app/"),
-              !path.dropLast().contains(".app/"), executable.hasPrefix(path),
-              policy == .regular || policy == .accessory else { return false }
-        if p.path == executable { return true }
+              !path.dropLast().contains(".app/"), executable.hasPrefix(path) else { return false }
+        if policy == .prohibited { return backgroundInputMethod && p.path == executable }
+        guard policy == .regular || policy == .accessory else { return false }
+        if p.path == executable || isSafari(p) { return true }
         let bundle = URL(fileURLWithPath: path).lastPathComponent
         return p.path.contains("/\(id).code_sign_clone/") &&
             p.path.hasSuffix("/\(bundle).bundle/" + executable.dropFirst(path.count))
     }
 
+    func allowsManualQuit(_ p: Proc) -> Bool {
+        guard p.uid == getuid(), p.uid != 0, p.pid > 1, p.pid != getpid(), p.name != "WindowServer",
+              owns(p) else { return false }
+        guard id.hasPrefix("com.apple.") else { return !p.systemProcess }
+        guard policy == .regular else { return false }
+        if id == "com.apple.Safari" { return isSafari(p) }
+        if path.hasPrefix("/System/Applications/") { return p.path == executable }
+        return !p.systemProcess && (path.hasPrefix("/Applications/") || path.hasPrefix(NSHomeDirectory() + "/Applications/"))
+    }
+
     static func current() -> [RunningApp] {
-        onMain {
-            NSWorkspace.shared.runningApplications.compactMap { app in
-                guard let url = app.bundleURL else { return nil }
-                return RunningApp(pid: app.processIdentifier, id: app.bundleIdentifier ?? "", path: url.path + "/",
-                                  name: app.localizedName ?? "", executable: app.executableURL?.path ?? "",
-                                  policy: app.activationPolicy)
-            }
-        }
+        onMain { NSWorkspace.shared.runningApplications.compactMap(RunningApp.init) }
     }
 }
 
@@ -808,10 +846,21 @@ enum AppCategory: String, Encodable {
 struct AppSummary: Encodable, Identifiable {
     let id: String, name: String, category: AppCategory, isWhitelisted: Bool
     let targets: [Target], footprintBytes: UInt64, unknownCount: Int
-    let main: Target?, bundleID: String?, bundlePath: String?, regular: Bool
+    let main: Target?, registration: RunningApp?, bundlePath: String?, idleEligible: Bool
     let lockReason: String?
     var idleSeconds: TimeInterval?
-    var canQuit: Bool { main != nil && lockReason == nil }
+    var bundleID: String? { registration?.id }
+    var canQuit: Bool { category == .user && main != nil && registration != nil && lockReason == nil }
+    var canRecommend: Bool { canQuit && idleEligible && !isWhitelisted }
+    static let restartHint = "后台服务可能再次启动。可在「其他小程序」里关闭下次自动加载。"
+    func inputServices(in tools: [ResidentTool]) -> [ResidentTool] {
+        guard let app = registration, app.backgroundInputMethod else { return [] }
+        return tools.filter { tool in
+            guard tool.verifiedHelper, let target = tool.target, target != main else { return false }
+            return targets.contains(target) && tool.file.program.hasPrefix(app.path + "Contents/")
+        }
+    }
+
     var quitEffect: String {
         switch bundleID {
         case chromeID: return "所有 Chrome 窗口会关闭，未保存的网页内容可能丢失。"
@@ -819,10 +868,14 @@ struct AppSummary: Encodable, Identifiable {
         case "com.tencent.xinWeChat": return "重新打开微信前可能收不到新消息。"
         case "com.electron.lark", "com.bytedance.macos.feishu": return "飞书消息和通话可能中断。"
         default:
+            if registration?.backgroundInputMethod == true {
+                return "请先切换输入法。若仍在运行，会尝试结束输入法及其专属后台服务。" + Self.restartHint
+            }
             if name.contains("输入法") || bundlePath?.contains("/Input Methods/") == true {
                 return "输入法会暂停，切换输入法时系统可能重新启动它。"
             }
             if name == "Deck" { return "剪贴板历史将暂停记录。" }
+            if registration?.policy == .accessory { return "它提供的后台功能会暂停，正在进行的任务可能中断。" }
             return "窗口会关闭，正在进行的任务可能中断。请先保存工作。"
         }
     }
@@ -977,17 +1030,24 @@ extension Snapshot {
             let app = registered.count == 1 ? registered.first : nil
             let sorted = members.sorted { $0.pid < $1.pid }
             let root = app.flatMap { byPID[$0.pid] } ?? key.standalone.flatMap { byPID[$0] } ?? sorted[0]
-            let category: AppCategory = members.contains { callers.contains($0.pid) } ? .workspace :
+            let original: AppCategory = members.contains { callers.contains($0.pid) } ? .workspace :
                 self.category(of: root, bundleID: app?.id)
             let label = protected[root.pid]
+            let managed = label?.hasPrefix("公司管理服务") == true
+            let category: AppCategory = original == .system && !managed && app?.allowsManualQuit(root) == true
+                ? .user : original
             let locked: String?
             switch category {
-            case .workspace: locked = "工作台及当前调用链受保护"
-            case .system: locked = "系统、受管理或其他用户的进程"
-            case .unknown: locked = "无法确认进程身份"
+            case .workspace: locked = "正在使用的工作台，不能退出"
+            case .system:
+                if managed { locked = "公司管理软件，不能退出" }
+                else if root.uid != 0 && root.uid != getuid() && root.name != "WindowServer" && !root.path.hasPrefix("/System/") {
+                    locked = "其他用户的进程，不能退出"
+                } else { locked = "系统核心进程，不能退出" }
+            case .unknown: locked = "身份读不全，为安全先保留"
             case .user:
-                if app == nil { locked = "无法唯一确认应用主程序" }
-                else if checks?.failed(in: members) != false { locked = "无法确认，已保留" }
+                if app == nil { locked = "认不出主程序，为安全先保留" }
+                else if checks?.failed(in: members) != false { locked = "身份读不全，为安全先保留" }
                 else if let label, label != "Chrome", !label.hasPrefix("白名单"),
                         !(label == "飞书" && ["com.electron.lark", "com.bytedance.macos.feishu"].contains(app?.id ?? "")) {
                     locked = "受保护的服务 · \(label)"
@@ -1002,8 +1062,9 @@ extension Snapshot {
                               isWhitelisted: white, targets: sorted.map(\.target),
                               footprintBytes: members.reduce(0) { $0 + $1.footprint },
                               unknownCount: members.filter { !$0.hasFootprint }.count,
-                              main: app == nil ? nil : root.target, bundleID: app?.id,
-                              bundlePath: key.path.map { String($0.dropLast()) }, regular: app?.policy == .regular,
+                              main: app == nil ? nil : root.target, registration: app,
+                              bundlePath: key.path.map { String($0.dropLast()) },
+                              idleEligible: original == .user && app?.policy == .regular,
                               lockReason: locked)
         }
         let ordered = summaries.sorted {
@@ -1099,7 +1160,7 @@ struct GUIIdleTracker {
     mutating func sample(_ s: Snapshot, apps: ApplicationList, now: TimeInterval,
                          complete: ([Proc]) -> Bool = completeTree) {
         var next = [Target: Observation]()
-        for app in apps.all where app.canQuit && app.regular && !app.isWhitelisted {
+        for app in apps.all where app.canRecommend {
             guard let main = app.main else { continue }
             let members = app.targets.compactMap { s.byPID[$0.pid] }
             // 包外子进程另有归属或漏读时，completeTree 会拒绝这一轮。
@@ -1121,7 +1182,7 @@ struct GUIIdleTracker {
         guard seen.values.contains(where: { $0.at - $0.since >= Self.minimum }),
               let owners = windows() else { return }
         for var app in list.rows + list.other {
-            guard app.canQuit, app.regular, !app.isWhitelisted, let main = app.main, let record = seen[main],
+            guard app.canRecommend, let main = app.main, let record = seen[main],
                   record.at - record.since >= Self.minimum,
                   !app.targets.contains(where: { owners.contains($0.pid) }) else { continue }
             app.idleSeconds = record.at - record.since
@@ -1525,6 +1586,7 @@ struct ResidentTool: Encodable, Identifiable {
     let loadState: LoadState, canToggle: Bool, loadHint: String
     let target: Target?, applicationID: String?, footprintBytes: UInt64?, processCount: Int
     let canQuit: Bool, isWhitelisted: Bool, quitEffect: String
+    let verifiedHelper: Bool  // 仅供输入法核对包内服务，不能据此单独退出或改变自启。
     let file: AgentFile // 仅用于执行前复核，不序列化路径和参数。
     enum CodingKeys: String, CodingKey {
         case id, name, label, source, loadState, canToggle, loadHint, target, applicationID, footprintBytes, processCount
@@ -1615,6 +1677,12 @@ enum LaunchAgents {
                 p.outerBundle == nil && p.ppid == 1 && !p.tty && p.pid > 1 && p.pid != getpid() &&
                 !s.running.contains(where: { $0.pid == p.pid }) && s.checks?.failed(in: toolMembers) == false
             } ?? false
+            let verifiedHelper = !hardLock && app == nil && process.map { p in
+                p.ppid == 1 && !p.tty && p.outerBundle != nil && p.path == file.program &&
+                s.checks?.failed(in: toolMembers) == false && !s.running.contains {
+                    $0.pid == p.pid && ($0.policy == .regular || $0.id.hasPrefix("com.apple."))
+                }
+            } == true
             let name = app?.name ?? label
             return ResidentTool(id: file.id, name: name, label: label, source: file.source, loadState: state,
                 canToggle: toggle, loadHint: toggle ? "仅更改下次是否自动加载，不影响当前运行。" :
@@ -1624,7 +1692,8 @@ enum LaunchAgents {
                 processCount: app?.targets.count ?? toolMembers.count,
                 canQuit: !hardLock && (app?.canQuit ?? maySignal),
                 isWhitelisted: app?.isWhitelisted ?? (service?.hasPrefix("白名单") == true),
-                quitEffect: app?.quitEffect ?? "后台任务会中断，系统可能重新启动它。", file: file)
+                quitEffect: app?.quitEffect ?? "后台任务会中断，系统可能重新启动它。",
+                verifiedHelper: verifiedHelper, file: file)
         }.sorted { ($0.label, $0.id) < ($1.label, $1.id) }
     }
 }
@@ -1656,15 +1725,18 @@ extension LaunchAgents {
     }
 }
 
-// MARK: - 手动退出。独立于清理选择，绝不升级为强制退出。
+// MARK: - 手动退出。只有单独确认的纯后台输入法可补发信号。
 
 enum QuitRequest {
     case application(String)
     case idle(Set<String>)
     case tool(String)
 
-    var needsTools: Bool {
+    func needsTools(in plan: Plan) -> Bool {
         if case .tool = self { return true }
+        if case .application(let id) = self {
+            return plan.applications.all.first { $0.id == id }?.registration?.backgroundInputMethod == true
+        }
         return false
     }
 
@@ -1688,49 +1760,58 @@ enum QuitRequest {
             guard id == selected else { return .denied("未确认此应用") }
         case .idle(let selected):
             guard selected.contains(id), let app = plan.applications.idle.first(where: { $0.id == id }),
-                  !app.isWhitelisted, app.regular, (app.idleSeconds ?? 0) >= GUIIdleTracker.minimum else {
+                  app.canRecommend, (app.idleSeconds ?? 0) >= GUIIdleTracker.minimum else {
                 return .denied("无法确认仍然闲置，已保留")
             }
         }
         guard let app = plan.applications.all.first(where: { $0.id == id }) else {
             return .denied("应用已退出或身份发生变化")
         }
-        guard app.category == .user, app.canQuit, let target = app.main,
-              let bundle = app.bundleID, let path = app.bundlePath else {
+        guard app.canQuit, let target = app.main, let registration = app.registration else {
             return .denied(app.lockReason ?? "此应用不能退出")
         }
-        return .application(target, bundle, path)
+        return .application(target, registration)
     }
 }
 
+enum QuitDelivery { case sent, refused, unverified }
+
 enum QuitRoute: Equatable {
     case denied(String)
-    case application(Target, String, String)
+    case application(Target, RunningApp)
     case agent(Target, String)
 
     var target: Target? {
         switch self {
         case .denied: return nil
-        case .application(let target, _, _), .agent(let target, _): return target
+        case .application(let target, _), .agent(let target, _): return target
+        }
+    }
+
+    func allows(_ prior: Proc) -> Bool {
+        guard prior.target == target, prior.identified, prior.pid != getpid() else { return false }
+        switch self {
+        case .denied: return false
+        case .application(_, let app): return app.allowsManualQuit(prior)
+        case .agent: return !prior.systemProcess && prior.outerBundle == nil
         }
     }
 
     // 在引擎队列等待，保持主线程可处理保存提示和应用退出通知。
-    fileprivate func send(_ prior: Proc) -> Bool {
-        guard prior.uid == getuid(), prior.pid > 1, prior.pid != getpid(), !prior.systemProcess,
-              prior.target == target else { return false }
+    fileprivate func send(_ prior: Proc) -> QuitDelivery {
+        guard allows(prior) else { return .unverified }
         switch self {
-        case .denied: return false
-        case .application(_, let bundle, let path):
+        case .denied: return .unverified
+        case .application(_, let registration):
             return onMain {
                 guard let app = NSRunningApplication(processIdentifier: prior.pid),
-                      app.bundleIdentifier == bundle, app.bundleURL?.path == path,
-                      !app.isTerminated, prior.matches(readProc(prior.pid)) else { return false }
-                return app.terminate()
+                      RunningApp(app) == registration, !app.isTerminated,
+                      prior.matches(readProc(prior.pid)) else { return .unverified }
+                return app.terminate() ? .sent : .refused
             }
         case .agent:
-            guard prior.outerBundle == nil, prior.matches(readProc(prior.pid)) else { return false }
-            return Darwin.kill(prior.pid, SIGTERM) == 0
+            guard prior.matches(readProc(prior.pid)) else { return .unverified }
+            return Darwin.kill(prior.pid, SIGTERM) == 0 ? .sent : .refused
         }
     }
 }
@@ -1743,17 +1824,8 @@ extension Cleaner {
             let results = request.ids.map { id in
                 onProgress(.started(id))
                 let outcome = attemptQuit(request, id: id, preview: preview, refresh: {
-                    plan(rechecking: true, includeTools: request.needsTools)
-                },
-                                          send: { $0.send($1) }, exited: { target in
-                    for _ in 0..<50 {
-                        if let live = readProc(target.pid) {
-                            if live.identified && live.target != target { return true }
-                        } else if Darwin.kill(target.pid, 0) == -1 && errno == ESRCH { return true }
-                        Thread.sleep(forTimeInterval: 0.1)
-                    }
-                    return false
-                })
+                    plan(rechecking: true, includeTools: request.needsTools(in: preview))
+                }, send: { $0.send($1) }, remaining: Self.waitForExit, signal: { Darwin.kill($0, SIGTERM) == 0 })
                 onProgress(.finished(outcome))
                 return outcome
             }
@@ -1761,13 +1833,27 @@ extension Cleaner {
         }
     }
 
+    private static func waitForExit(_ targets: [Target]) -> [Target] {
+        var waiting = targets
+        for _ in 0..<50 {
+            waiting.removeAll { target in
+                if let live = readProc(target.pid) { return live.identified && live.target != target }
+                return Darwin.kill(target.pid, 0) == -1 && errno == ESRCH
+            }
+            if waiting.isEmpty { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return waiting
+    }
+
     func attemptQuit(_ request: QuitRequest, id: String, preview: Plan, refresh: () -> Plan,
-                     send: (QuitRoute, Proc) -> Bool, exited: (Target) -> Bool) -> Outcome {
+                     send: (QuitRoute, Proc) -> QuitDelivery, remaining: ([Target]) -> [Target],
+                     read: (pid_t) -> Proc? = { readProc($0) }, signal: (pid_t) -> Bool) -> Outcome {
         func result(_ status: String, _ detail: String) -> Outcome { Outcome(id: id, status: status, detail: detail) }
         let original = request.route(id, in: preview)
         if case .denied(let reason) = original { return result("skipped", reason) }
         guard preview.warnings.isEmpty, let target = original.target, let prior = preview.processes[target.pid],
-              prior.uid == getuid(), prior.target == target, prior.identified, !prior.systemProcess else {
+              original.allows(prior) else {
             return result("skipped", "无法确认身份，已保留")
         }
         let fresh = refresh()
@@ -1784,8 +1870,48 @@ extension Cleaner {
                 return result("skipped", "刚才又在工作，已保留")
             }
         }
-        guard send(current, prior) else { return result("failed", "未能发送退出请求") }
-        return exited(target) ? result("terminated", "已退出") : result("failed", "5 秒后仍未退出，未强制结束")
+        let delivery = send(current, prior)
+        guard delivery != .unverified else { return result("skipped", "身份读不全，为安全先保留") }
+        let mainExited = delivery == .sent && remaining([target]).isEmpty
+        guard case .application = request, case .application(_, let registration) = current,
+              registration.backgroundInputMethod,
+              let app = preview.applications.all.first(where: { $0.id == id }) else {
+            if delivery == .refused { return result("failed", "未能发送退出请求") }
+            if mainExited { return result("terminated", "已退出") }
+            if case .agent = current { return result("failed", "5 秒后仍未退出，未强制结束") }
+            return result("failed", "5 秒后仍未退出，请检查是否有保存提示")
+        }
+
+        // 仅补发给用户确认过、复查仍受同一启动项管理的原实例。应用汇总里的其他进程不具备此权限。
+        let services = app.inputServices(in: preview.tools)
+        if mainExited && services.isEmpty { return result("terminated", "已退出") }
+        let latest = refresh()
+        guard latest.warnings.isEmpty else { return result("failed", "无法核实输入法状态，未补发退出请求") }
+        var waiting = [Target]()
+        if !mainExited {
+            guard request.route(id, in: latest) == original, prior.matches(latest.processes[target.pid]),
+                  prior.matches(read(target.pid)) else { return result("skipped", "身份或状态发生变化，已保留") }
+            guard signal(target.pid) else { return result("failed", "输入法仍在运行") }
+            waiting.append(target)
+        } else if latest.applications.all.contains(where: {
+            $0.bundlePath == app.bundlePath && $0.main != nil && $0.main != target
+        }) {
+            return result("terminated", "已退出") // 面板用新清单核实重启，保留新实例使用的服务。
+        }
+        for service in services {
+            guard let member = service.target, let old = preview.processes[member.pid],
+                  old.target == member, !old.systemProcess, old.pid != getpid(), old.outerBundle == registration.path,
+                  [fresh, latest].allSatisfy({ plan in
+                      old.matches(plan.processes[member.pid]) && plan.tools.contains {
+                          $0.verifiedHelper && $0.file == service.file && $0.target == member
+                      }
+                  }), old.matches(read(member.pid)) else { continue }
+            if signal(member.pid) { waiting.append(member) }
+        }
+        if !waiting.isEmpty && remaining(waiting).contains(target) {
+            return result("failed", "输入法仍在运行，未强制结束")
+        }
+        return result("terminated", "已退出")
     }
 }
 

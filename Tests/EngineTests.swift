@@ -65,8 +65,10 @@ enum EngineTests {
         print("PASS 两种页大小、分项与缺失读数，可用内存增/平/减/未知")
     }
 
-    static func application(_ p: Proc, _ id: String) -> RunningApp {
-        RunningApp(pid: p.pid, id: id, path: p.outerBundle!, name: p.name, executable: p.path, policy: .regular)
+    static func application(_ p: Proc, _ id: String, _ policy: NSApplication.ActivationPolicy = .regular,
+                            path: String? = nil, info: [String: Any]? = nil) -> RunningApp {
+        RunningApp(pid: p.pid, id: id, path: path ?? p.outerBundle!, name: p.name, executable: p.path, policy: policy,
+                   readInfo: { _ in info })
     }
 
     static func applications() {
@@ -262,8 +264,8 @@ enum EngineTests {
         func simulate(_ p: Proc, _ fresh: Plan, success: Bool = true) -> Outcome {
             let row = initial.applications.all.first { $0.targets.contains(p.target) }!
             return cleaner.attemptQuit(.application(row.id), id: row.id, preview: initial, refresh: { fresh },
-                send: { route, prior in requests += 1; return route.target == prior.target },
-                exited: { _ in success })
+                send: { route, prior in requests += 1; return route.target == prior.target ? .sent : .unverified },
+                remaining: { success ? [] : $0 }, signal: { _ in fatalError("普通应用不能补发信号") })
         }
         for p in [service, workspace] {
             let result = simulate(p, initial)
@@ -280,6 +282,155 @@ enum EngineTests {
         precondition(simulate(gui, busy, success: false).status == "failed" && requests == 1)
         precondition(simulate(gui, busy).status == "terminated" && requests == 2)
         print("PASS 只读系统服务、身份变化、点名退出允许活动、超时仅请求一次（模拟）")
+    }
+
+    static func manualApplications() {
+        let notes = proc(601, "/System/Applications/Notes.app/Contents/MacOS/Notes")
+        let finder = proc(602, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")
+        let login = proc(603, "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow")
+        let server = proc(604, "/System/Library/PrivateFrameworks/SkyLight.framework/WindowServer", uid: 88)
+        let root = proc(605, "/Applications/Root.app/Contents/MacOS/Root", uid: 0)
+        let mission = proc(606, "/System/Applications/Mission Control.app/Contents/MacOS/Mission Control")
+        let siri = proc(607, "/System/Applications/Siri.app/Contents/MacOS/Siri")
+        let safari = proc(608, "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari")
+        let agent = proc(609, "/System/Volumes/Preboot/Cryptexes/App/usr/Agent.app/Contents/MacOS/Agent")
+        let pages = proc(610, "/Applications/Pages.app/Contents/MacOS/Pages")
+        let managed = proc(611, "/Applications/aTrust.app/Contents/MacOS/aTrust")
+        let work = proc(612, "/Applications/VibeBoss.app/Contents/MacOS/VibeBoss")
+        let unknown = proc(613, "", start: 0)
+        let other = proc(614, "/Applications/Other.app/Contents/MacOS/Other", uid: 65534)
+        let accessory = proc(615, "/Applications/Helper.app/Contents/MacOS/Helper")
+        let editor = proc(616, "/Applications/Editor.app/Contents/MacOS/Editor")
+        let apps = [application(notes, "com.apple.Notes"), application(finder, "com.apple.finder"),
+                    application(login, "com.apple.loginwindow"), application(root, "test.root"),
+                    application(mission, "com.apple.exposelauncher", .accessory),
+                    application(siri, "com.apple.siri.launcher", .prohibited),
+                    RunningApp(pid: safari.pid, id: "com.apple.Safari", path: "/Applications/Safari.app/",
+                               name: "Safari", executable: "/Applications/Safari.app/Contents/MacOS/Safari", policy: .regular),
+                    application(agent, "com.apple.Safari"), application(pages, "com.apple.iWork.Pages"),
+                    application(managed, "test.managed"), application(work, "test.work"), application(other, "test.other"),
+                    application(accessory, "test.helper", .accessory), application(editor, "test.editor")]
+        let list = [notes, finder, login, server, root, mission, siri, safari, agent, pages, managed, work, unknown,
+                    other, accessory, editor]
+        let s = Snapshot(list, checks: Checks(), apps: apps, whitelist: [])
+        let plan = Cleaner().makePlan(s)
+        func row(_ p: Proc) -> AppSummary { plan.applications.other.first { $0.targets.contains(p.target) }! }
+        for p in [notes, safari, pages, accessory] {
+            let app = row(p)
+            precondition(app.category == .user && app.canQuit && !app.canRecommend)
+            let result = Cleaner().attemptQuit(.application(app.id), id: app.id, preview: plan, refresh: { plan },
+                send: { route, prior in
+                    precondition(route.target == p.target && route.allows(prior))
+                    return .sent
+                }, remaining: { $0 }, signal: { _ in fatalError("等待保存或取消退出时不能补发信号") })
+            precondition(result.status == "failed" && result.detail.contains("保存"))
+        }
+        for p in [finder, login, server, root, mission, siri, agent] {
+            precondition(!row(p).canQuit && row(p).lockReason == "系统核心进程，不能退出")
+        }
+        precondition(row(managed).lockReason == "公司管理软件，不能退出")
+        precondition(row(other).lockReason == "其他用户的进程，不能退出")
+        precondition(!row(work).canQuit && !row(unknown).canQuit && row(unknown).category == .unknown)
+        var unverified = s
+        unverified.checks?.unverified.insert(notes.pid)
+        precondition(unverified.applicationList().all.first { $0.main == notes.target }?.canQuit == false)
+        var tracker = GUIIdleTracker()
+        var candidates = s.applicationList()
+        for i in 0...240 { tracker.sample(s, apps: candidates, now: Double(i * 30), complete: { _ in true }) }
+        tracker.recommend(in: &candidates, windows: { [] })
+        precondition(candidates.idle.map(\.main) == [editor.target])
+        // 同一批进程，去掉新放开的应用登记后，比较自动清理的每一项及其资格。
+        let control = Cleaner().makePlan(Snapshot(list, checks: Checks(), apps: apps.filter {
+            ![notes, pages, safari].map(\.pid).contains($0.pid)
+        }, whitelist: []))
+        precondition(!plan.items.isEmpty && plan.items.map(\.id) == control.items.map(\.id))
+        precondition(plan.items.map(\.autoEligible) == control.items.map(\.autoEligible))
+        precondition(plan.selected(.automatic) == control.selected(.automatic) && plan.selected(.automatic).isEmpty)
+        print("PASS 苹果普通应用、Safari 链接、后台与核心保护、取消保存、两小时闲置和自动清理范围")
+    }
+
+    static func inputMethods() {
+        let path = "/Library/Input Methods/Chatterfly.app/"
+        let nested = path + "Contents/ChatterflyTaskManager.app/"
+        let id = "com.tencent.inputmethod.chatterfly"
+        let info = ["CFBundleIdentifier": id, "CFBundleExecutable": "Chatterfly", "InputMethodConnectionName": "test"]
+        let main = proc(701, path + "Contents/MacOS/Chatterfly")
+        let service = proc(702, path + "Contents/ChatterflyServices")
+        let manager = proc(703, nested + "Contents/MacOS/ChatterflyTaskManager")
+        let outer = application(main, id, .prohibited, info: info)
+        let task = application(manager, "com.tencent.ChatterflyTaskManager", .accessory, path: nested)
+        let daemon = application(service, "", .prohibited, path: service.path + "/")
+        let group = [main, service, manager]
+        func snapshot(_ apps: [RunningApp], _ processes: [Proc] = group) -> ApplicationList {
+            Snapshot(processes, checks: Checks(), apps: apps, whitelist: []).applicationList()
+        }
+        precondition(snapshot([task, daemon]).all.first?.canQuit == false)
+        precondition(snapshot([application(main, id), task]).all.first?.main == main.target)
+        let duplicate = proc(704, main.path)
+        let repeated = snapshot([outer, task, application(duplicate, id, .prohibited, info: info)], group + [duplicate])
+        precondition(repeated.all.count == 1 && !repeated.all[0].canQuit)
+        precondition(!application(main, id, .prohibited).owns(main))
+        precondition(!application(main, "wrong.id", .prohibited, info: info).owns(main))
+        for bad in [proc(705, "/Applications/Chatterfly.app/Contents/MacOS/Chatterfly"),
+                    proc(706, path + "Contents/MacOS/Other")] {
+            precondition(!application(bad, id, .prohibited, info: info).owns(bad))
+        }
+        let personal = proc(707, NSHomeDirectory() + path + "Contents/MacOS/Chatterfly")
+        precondition(application(personal, id, .prohibited, info: info).owns(personal))
+        func plan(_ processes: [Proc], protected: pid_t? = nil) -> Plan {
+            var checks = Checks()
+            let files = [service, manager].map { p -> AgentFile in
+                let label = "com.tencent." + p.name
+                checks.jobPIDs[label] = processes.first { $0.path == p.path }?.pid
+                return AgentFile(source: .shared, url: URL(fileURLWithPath: "/Library/LaunchAgents/" + label + ".plist"),
+                                 label: label, program: p.path, disabled: false, trusted: true)
+            }
+            var s = Snapshot(processes, checks: checks, apps: [outer, task, daemon], whitelist: [])
+            if let protected { s.protected[protected] = "公司管理服务" }
+            var result = Cleaner().makePlan(s)
+            result.tools = LaunchAgents.tools(files, snapshot: s, apps: result.applications, states: [:]) { _ in .enabled }
+            return result
+        }
+        let initial = plan(group)
+        let app = initial.applications.all[0]
+        precondition(app.main == main.target && app.canQuit && !app.canRecommend && app.targets.count == 3)
+        precondition(app.inputServices(in: initial.tools).count == 2 && initial.tools.allSatisfy { !$0.canQuit })
+        let prompt = QuitPrompt(application: app, tools: initial.tools)
+        precondition(prompt.request.needsTools(in: initial))
+        var signals = [pid_t]()
+        func simulate(_ delivery: QuitDelivery, latest: Plan = initial, mainGone: Bool = false,
+                      changed: Proc? = nil) -> Outcome {
+            signals.removeAll()
+            var first = true
+            return Cleaner().attemptQuit(prompt.request, id: app.id, preview: initial, refresh: {
+                defer { first = false }
+                return first ? initial : latest
+            }, send: { route, _ in
+                precondition(route.target == main.target)
+                return delivery
+            }, remaining: { signals.isEmpty && !mainGone ? $0 : [] },
+               read: { changed?.pid == $0 ? changed : latest.processes[$0] },
+               signal: { signals.append($0); return true })
+        }
+        let result = simulate(.sent)
+        precondition(result.status == "terminated" && signals == group.map(\.pid))
+        precondition(simulate(.refused).status == "terminated" && signals == group.map(\.pid))
+        precondition(simulate(.unverified).status == "skipped" && signals.isEmpty)
+        precondition(simulate(.sent, changed: proc(main.pid, main.path, start: 2)).status == "skipped" && signals.isEmpty)
+        _ = simulate(.sent, latest: plan(group, protected: manager.pid))
+        precondition(signals == [main.pid, service.pid])
+        _ = simulate(.sent, changed: proc(service.pid, service.path, start: 2))
+        precondition(signals == [main.pid, manager.pid])
+        let restarted = proc(708, manager.path, start: 2)
+        let after = plan([service, restarted])
+        _ = simulate(.sent, latest: after, mainGone: true)
+        precondition(signals == [service.pid])
+        let message = prompt.result([result], delta: nil, refreshed: after)
+        precondition(message.contains("后台服务又启动了") && message.contains("关闭下次自动加载"))
+        precondition(prompt.result([result], delta: nil, refreshed: plan([manager])).contains("仍有后台服务"))
+        let custom = Outcome(id: app.id, status: "terminated", detail: "主程序已退出")
+        precondition(prompt.result([custom], delta: nil, refreshed: plan([])).contains(custom.detail))
+        print("PASS 输入法外层身份、三进程退出、核验失败、跳过受保护与新实例、后台重启回执")
     }
 
     static func idle() {
@@ -325,7 +476,8 @@ enum EngineTests {
             precondition(list([]).idle.isEmpty)
         }
         let skipped = Cleaner().attemptQuit(request, id: app.id, preview: preview, refresh: { Cleaner().makePlan(s) },
-            send: { _,_ in fatalError("已恢复活动仍被请求退出") }, exited: { _ in true })
+            send: { _,_ in fatalError("已恢复活动仍被请求退出") }, remaining: { _ in [] },
+            signal: { _ in fatalError("闲置退出不能补发信号") })
         precondition(skipped.status == "skipped")
         print("PASS 模拟两小时、窗口与缺失、CPU/磁盘变化、子树变化、漏采、白名单、批量重查")
     }
@@ -360,8 +512,8 @@ enum EngineTests {
         var sent = 0
         let result = Cleaner().attemptQuit(request, id: active.id, preview: plan, refresh: { plan }, send: { route, _ in
             sent += 1
-            return route == .agent(task.target, label)
-        }, exited: { _ in false })
+            return route == .agent(task.target, label) ? .sent : .unverified
+        }, remaining: { $0 }, signal: { _ in fatalError("不能重复通知常驻工具") })
         precondition(sent == 1 && result.status == "failed")
         let blocked = LaunchAgents.change(false, tool: active, current: tool([file], [label: false])) { _, _ in
             fatalError("过期的设置不应触发写入")
@@ -455,6 +607,8 @@ enum EngineTests {
         do { try nativeHelperOwnership() } catch { print("FAIL 临时应用包", error); exit(1) }
         sharedRuntimeOwnership()
         quit()
+        manualApplications()
+        inputMethods()
         idle()
         tools()
         print("只读窗口检查 · 可见窗口所属进程数", visibleWindowOwners()?.count as Any)

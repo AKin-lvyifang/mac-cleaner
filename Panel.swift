@@ -255,8 +255,9 @@ struct QuitChoice: Identifiable {
     let effect: String
     let app: AppSummary?
     let tool: ResidentTool?
+    let services: [ResidentTool]
 
-    init(_ row: AppSummary) {
+    init(_ row: AppSummary, tools: [ResidentTool] = []) {
         id = row.id
         name = row.name
         size = Footprint([row]).text
@@ -264,6 +265,7 @@ struct QuitChoice: Identifiable {
         effect = row.quitEffect
         app = row
         tool = nil
+        services = row.inputServices(in: tools)
     }
 
     init(_ tool: ResidentTool, name: String, app: AppSummary?) {
@@ -274,6 +276,7 @@ struct QuitChoice: Identifiable {
         effect = tool.quitEffect
         self.tool = tool
         self.app = app
+        services = []
     }
 
     // 原进程确实退出后，只有同一服务或同一应用出现不同的运行实例才算重新运行。
@@ -287,20 +290,32 @@ struct QuitChoice: Identifiable {
             return plan.processes[main.pid]?.uid == getuid()
         }
     }
+
+    func serviceNotice(in plan: Plan) -> String {
+        guard !services.isEmpty else { return "" }
+        if services.contains(where: { old in
+            plan.tools.contains { $0.file == old.file && $0.target != nil && $0.target != old.target }
+        }) { return "。后台服务又启动了。可在「其他小程序」里关闭下次自动加载。" }
+        if services.contains(where: { service in
+            guard let prior = service.target else { return false }
+            return plan.processes[prior.pid]?.target == prior
+        }) { return "。仍有后台服务在运行。" }
+        return ""
+    }
 }
 
 struct QuitPrompt {
     let request: QuitRequest
     let choices: [QuitChoice]
 
-    init(application: AppSummary) {
+    init(application: AppSummary, tools: [ResidentTool]) {
         request = .application(application.id)
-        choices = [QuitChoice(application)]
+        choices = [QuitChoice(application, tools: tools)]
     }
 
     init(idle: [AppSummary]) {
         request = .idle(Set(idle.map(\.id)))
-        choices = idle.map(QuitChoice.init)
+        choices = idle.map { QuitChoice($0) }
     }
 
     init(tool: ResidentTool, name: String, app: AppSummary?) {
@@ -312,7 +327,8 @@ struct QuitPrompt {
         let lines = choices.map { choice -> String in
             guard let outcome = outcomes.first(where: { $0.id == choice.id }) else { return choice.name + " · 结果未知" }
             if outcome.status == "terminated" {
-                return choice.name + (choice.restarted(in: refreshed) ? " · 重新运行了" : " · 已退出")
+                let detail = choice.restarted(in: refreshed) ? "重新运行了" : outcome.detail
+                return choice.name + " · " + detail + choice.serviceNotice(in: refreshed)
             }
             return choice.name + " · 没退出，" + outcome.detail
         }
@@ -1309,7 +1325,7 @@ struct ApplicationRow: View {
                     if app.canQuit {
                         Text(app.quitEffect).fixedSize(horizontal: false, vertical: true)
                         Button {
-                            model.confirmation = idle ? QuitPrompt(idle: [app]) : QuitPrompt(application: app)
+                            model.confirmation = idle ? QuitPrompt(idle: [app]) : QuitPrompt(application: app, tools: plan.tools)
                         } label: {
                             Label("退出 " + app.name, systemImage: "power")
                                 .font(.system(size: 12, weight: .semibold)).foregroundColor(Tone.red)
@@ -1319,7 +1335,7 @@ struct ApplicationRow: View {
                         }
                         .buttonStyle(PressStyle()).focusable(false).disabled(!model.canAct)
                     } else {
-                        Label(app.lockReason ?? "无法确认应用身份", systemImage: "lock")
+                        Label(app.lockReason ?? "身份读不全，为安全先保留", systemImage: "lock")
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }

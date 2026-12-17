@@ -9,7 +9,7 @@ if (( $# > 1 )) || [[ $# -eq 1 && "$1" != "--package" && "$1" != "--dmg" ]]; the
   echo "用法：./build.sh [--package | --dmg]" >&2
   exit 2
 fi
-VERSION="1.4.0"
+VERSION="1.4.1"
 LABEL="io.github.maccleaner"
 STAGE="build/Mac Cleaner.app"
 APP="/Applications/Mac Cleaner.app"
