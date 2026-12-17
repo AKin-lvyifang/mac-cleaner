@@ -295,11 +295,11 @@ struct QuitChoice: Identifiable {
         guard !services.isEmpty else { return "" }
         if services.contains(where: { old in
             plan.tools.contains { $0.file == old.file && $0.target != nil && $0.target != old.target }
-        }) { return "。后台服务又启动了。可在「其他小程序」里关闭下次自动加载。" }
+        }) { return "后台服务又启动了。可在「其他小程序」里关闭下次自动加载。" }
         if services.contains(where: { service in
             guard let prior = service.target else { return false }
             return plan.processes[prior.pid]?.target == prior
-        }) { return "。仍有后台服务在运行。" }
+        }) { return "仍有后台服务在运行。" }
         return ""
     }
 }
@@ -328,9 +328,10 @@ struct QuitPrompt {
             guard let outcome = outcomes.first(where: { $0.id == choice.id }) else { return choice.name + " · 结果未知" }
             if outcome.status == "terminated" {
                 let detail = choice.restarted(in: refreshed) ? "重新运行了" : outcome.detail
-                return choice.name + " · " + detail + choice.serviceNotice(in: refreshed)
+                let notice = choice.serviceNotice(in: refreshed)
+                return choice.name + " · " + detail + (notice.isEmpty || detail.hasSuffix("。") ? "" : "。") + notice
             }
-            return choice.name + " · 没退出，" + outcome.detail
+            return choice.name + " · " + outcome.detail
         }
         let change: String
         if let delta {

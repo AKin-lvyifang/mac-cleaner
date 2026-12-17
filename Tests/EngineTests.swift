@@ -377,18 +377,19 @@ enum EngineTests {
         }
         let personal = proc(707, NSHomeDirectory() + path + "Contents/MacOS/Chatterfly")
         precondition(application(personal, id, .prohibited, info: info).owns(personal))
-        func plan(_ processes: [Proc], protected: pid_t? = nil) -> Plan {
+        func plan(_ processes: [Proc], protected: pid_t? = nil, keepAlive: Set<pid_t> = []) -> Plan {
             var checks = Checks()
-            let files = [service, manager].map { p -> AgentFile in
+            let files = ([service, manager] + (keepAlive.contains(main.pid) ? [main] : [])).map { p -> AgentFile in
                 let label = "com.tencent." + p.name
                 checks.jobPIDs[label] = processes.first { $0.path == p.path }?.pid
                 return AgentFile(source: .shared, url: URL(fileURLWithPath: "/Library/LaunchAgents/" + label + ".plist"),
-                                 label: label, program: p.path, disabled: false, trusted: true)
+                                 label: label, program: p.path, disabled: false, trusted: true, keepAlive: keepAlive.contains(p.pid))
             }
             var s = Snapshot(processes, checks: checks, apps: [outer, task, daemon], whitelist: [])
             if let protected { s.protected[protected] = "公司管理服务" }
             var result = Cleaner().makePlan(s)
             result.tools = LaunchAgents.tools(files, snapshot: s, apps: result.applications, states: [:]) { _ in .enabled }
+            result.applications.addServiceHints(result.tools)
             return result
         }
         let initial = plan(group)
@@ -431,6 +432,31 @@ enum EngineTests {
         let custom = Outcome(id: app.id, status: "terminated", detail: "主程序已退出")
         precondition(prompt.result([custom], delta: nil, refreshed: plan([])).contains(custom.detail))
         print("PASS 输入法外层身份、三进程退出、核验失败、跳过受保护与新实例、后台重启回执")
+
+        var stops = [pid_t]()
+        func mixed(_ keepAlive: Set<pid_t>, delivery: QuitDelivery) -> Outcome {
+            let preview = plan(group, keepAlive: keepAlive)
+            let row = preview.applications.all[0]
+            precondition(row.quitEffect.contains("切换输入法") && row.quitEffect.contains("自动重启"))
+            signals.removeAll()
+            stops.removeAll()
+            return Cleaner().attemptQuit(.application(row.id), id: row.id, preview: preview, refresh: { preview },
+                send: { route, p in
+                    if case .bootout = route { stops.append(p.pid); return delivery }
+                    precondition(p.pid == main.pid)
+                    return .sent
+                }, remaining: { _ in [] }, read: { preview.processes[$0] },
+                signal: { signals.append($0); return true })
+        }
+        precondition(mixed([service.pid], delivery: .stopped).status == "terminated")
+        precondition(stops == [service.pid] && signals == [manager.pid])
+        precondition(mixed([service.pid], delivery: .stopFailed("失败")).status == "failed")
+        precondition(stops == [service.pid] && signals == [manager.pid])
+        precondition(mixed([main.pid, service.pid], delivery: .stopped).status == "terminated")
+        precondition(stops == [main.pid, service.pid] && signals == [manager.pid])
+        precondition(mixed([main.pid], delivery: .stopFailed("失败")).status == "failed")
+        precondition(stops == [main.pid] && signals.isEmpty)
+        print("PASS 输入法主程序与专属服务混合退出，卸下失败不向同一服务补发信号")
     }
 
     static func idle() {
@@ -528,6 +554,136 @@ enum EngineTests {
         print("PASS 托管关联、标签冲突、授权未知、系统服务、状态漂移、回读不符、单次通知（模拟）")
     }
 
+    static func bootout() {
+        for value: Any in [true, ["SuccessfulExit": false], ["SuccessfulExit": true], ["Crashed": false],
+                           ["Crashed": true, "SuccessfulExit": false], ["AfterInitialDemand": true, "SuccessfulExit": false]] {
+            precondition(AgentFile.restartsOnExit(value))
+        }
+        for value: Any? in [nil, false, [:], ["Crashed": true], ["AfterInitialDemand": true], ["PathState": ["/tmp": true]],
+                            ["OtherJobEnabled": ["other": true]], ["NetworkState": false], ["SuccessfulExit": 0], 1, "true"] {
+            precondition(!AgentFile.restartsOnExit(value))
+        }
+        let label = "org.example.driver"
+        let driver = proc(801, "/Library/Example/Driver.app/Contents/MacOS/Driver")
+        let url = URL(fileURLWithPath: "/Library/LaunchAgents/org.example.options.plist")
+        func parse(_ name: String = label, source: AgentFile.Source = .shared, owner: uid_t = 0, mode: UInt32 = 0o755,
+                   program: String = driver.path, argument: String = "--agent", disabled: Bool = false) -> AgentFile? {
+            let data = try! PropertyListSerialization.data(fromPropertyList: [
+                "Label": name, "ProgramArguments": [program, argument], "KeepAlive": ["SuccessfulExit": false],
+                "Disabled": disabled
+            ], format: .xml, options: 0)
+            return AgentFile.parse(data, url: url, source: source, owner: owner, mode: mode)
+        }
+        let file = parse()!
+        precondition(file.trusted && file.keepAlive && parse("com.apple.test") == nil)
+        precondition(!parse(source: .personal, owner: getuid())!.trusted)
+        precondition(!parse(owner: getuid())!.trusted && !parse(mode: 0o775)!.trusted)
+        print("PASS KeepAlive 条件、共享文件名与标签不同、个人文件名、所有者与写入权限")
+
+        func plan(_ files: [AgentFile] = [file], process: Proc = driver, policy: NSApplication.ActivationPolicy? = .accessory,
+                  loaded: Bool = true, states: [String: Bool] = [:], otherJob: Bool = false) -> Plan {
+            var checks = Checks()
+            if loaded {
+                checks.jobPIDs[files[0].label] = process.pid
+                checks.loadedLabels.insert(files[0].label)
+                checks.managed.insert(process.pid)
+                if otherJob { checks.jobPIDs["another"] = process.pid }
+            }
+            let apps = policy.map { [application(process, label, $0)] } ?? []
+            let s = Snapshot(loaded ? [process] : [], checks: checks, apps: loaded ? apps : [], whitelist: [])
+            var p = Cleaner().makePlan(s)
+            p.tools = LaunchAgents.tools(files, snapshot: s, apps: p.applications, states: states) { _ in .enabled }
+            p.applications.addServiceHints(p.tools)
+            return p
+        }
+        let preview = plan(), app = preview.applications.all[0], tool = preview.tools[0]
+        let fromApp = QuitRequest.application(app.id), fromTool = QuitRequest.tool(tool.id)
+        precondition(app.canQuit && tool.canToggle && tool.canQuit && !app.canRecommend)
+        precondition(app.quitEffect.contains("自动重启") && tool.quitEffect == app.quitEffect)
+        precondition(fromApp.needsTools(in: preview) && fromTool.needsTools(in: preview))
+        precondition(preview.selected(.automatic).isEmpty && preview.applications.idle.isEmpty)
+        let unloaded = plan(loaded: false)
+        let toggle = unloaded.tools[0]
+        precondition(toggle.canToggle && toggle.loadState == .enabled && !toggle.canQuit)
+        precondition(plan([parse(disabled: true)!], loaded: false).tools[0].loadState == .disabled)
+        precondition(plan([parse(disabled: true)!], loaded: false, states: [label: true]).tools[0].loadState == .enabled)
+        let target = LaunchAgents.domain + "/" + label
+        let change = LaunchAgents.change(false, tool: toggle, current: toggle) { _, args in
+            if args == ["disable", target] { return "" }
+            precondition(args == ["print-disabled", LaunchAgents.domain])
+            return "disabled services = {\n \"\(label)\" => disabled\n}\n"
+        }
+        precondition(change.status == "updated")
+        print("PASS 服务卸下后仍可切换，显式覆盖优先于配置默认值")
+
+        let job = "\(target) = {\n\tpath = \(url.path)\n\ttype = LaunchAgent\n\tdomain = \(LaunchAgents.domain) [100003]\n\tpid = 801\n}\n"
+        let list = "PID\tStatus\tLabel\n-\t0\tanother\n"
+        var commands = [[String]]()
+        func simulate(_ request: QuitRequest = fromApp, fresh: Plan = preview, info: String = job, live: Proc = driver,
+                      accepted: Bool = true, exited: Bool = true, after: String? = list) -> Outcome {
+            commands.removeAll()
+            return Cleaner().attemptQuit(request, id: request.ids[0], preview: preview, refresh: { fresh },
+                send: { route, prior in
+                    guard case .bootout = route else { fatalError("不能退回普通退出") }
+                    return route.send(prior, run: { cmd, args in
+                        precondition(cmd == "/bin/launchctl")
+                        commands.append(args)
+                        switch args {
+                        case ["print", target]: return info
+                        case ["bootout", target]: return accepted ? "" : nil
+                        case ["list"]: return after
+                        default: fatalError("错误的服务命令")
+                        }
+                    }, read: { _ in live }, remaining: { exited ? [] : $0 })
+                }, remaining: { _ in fatalError("不能重复等待") }, signal: { _ in fatalError("不能补发信号") })
+        }
+        for request in [fromApp, fromTool] {
+            let result = simulate(request)
+            precondition(result.status == "terminated" && result.detail.contains("未修改下次自动加载"))
+            precondition(commands == [["print", target], ["bootout", target], ["list"]])
+        }
+        let standalone = proc(802, "/opt/example/service")
+        let standaloneFile = parse(program: standalone.path)!
+        let independent = plan([standaloneFile], process: standalone, policy: nil)
+        precondition(fromTool.route(tool.id, in: independent) == .bootout(standalone.target, standaloneFile))
+        print("PASS 后台应用和常驻工具双入口、独立工具、命令目标与卸下回读（模拟）")
+
+        for unsafe in [plan([file, file]), plan(otherJob: true), plan([parse(source: .daemon)!]),
+                       plan([parse("io.github.maccleaner")!]), plan([parse("test.vibeboss")!]),
+                       plan([parse("test.airwatch")!]), plan([parse(program: "/opt/other")!]),
+                       plan(process: proc(driver.pid, driver.path, uid: 0))] {
+            precondition(unsafe.tools.allSatisfy { !$0.canQuit && !$0.canToggle })
+            precondition(simulate(fresh: unsafe).status == "skipped" && commands.isEmpty)
+        }
+        for changed in [plan([parse(argument: "--different")!]), plan(process: proc(driver.pid, driver.path, start: 2)),
+                        plan(process: proc(803, driver.path)), plan(policy: .regular), unloaded] {
+            precondition(simulate(fresh: changed).status == "skipped" && commands.isEmpty)
+        }
+        for invalid in ["", job.replacingOccurrences(of: "\tpid = 801", with: "\tpid = 802\n\t\tpid = 801"),
+                        job.replacingOccurrences(of: url.path, with: "/tmp/other.plist"),
+                        job.replacingOccurrences(of: "domain = gui/", with: "domain = user/")] {
+            precondition(simulate(info: invalid).status == "skipped" && commands == [["print", target]])
+        }
+        precondition(simulate(live: proc(801, driver.path, start: 2)).status == "skipped" && commands.count == 1)
+        print("PASS 标签冲突、保护对象、PID 复用、配置与服务域变化均不卸下")
+        precondition(simulate(accepted: false).status == "failed" && commands.count == 2)
+        precondition(simulate(exited: false).status == "failed")
+        precondition(simulate(after: nil).status == "failed")
+        precondition(simulate(after: list + "-\t0\t\(label)\n").status == "failed")
+        precondition(simulate(after: list + "804\t0\t\(label)\n").detail.contains("又启动") && commands.count == 3)
+        print("PASS 拒绝、仍运行、回读失败、仍加载和新实例均不误报成功，不追杀")
+        var regular = plan(policy: .regular)
+        var row = regular.applications.all[0]
+        let normal = QuitRoute.application(driver.target, row.registration!)
+        precondition(fromApp.route(app.id, in: regular) == normal && fromTool.route(tool.id, in: regular) == normal)
+        row.idleSeconds = GUIIdleTracker.minimum
+        regular.applications = ApplicationList(idle: [row])
+        let idle = QuitRequest.idle([row.id])
+        precondition(!idle.needsTools(in: regular) && idle.route(row.id, in: regular) == normal)
+        precondition(regular.selected(.automatic).isEmpty)
+        print("PASS 前台应用、单个闲置退出、自动清理均不卸下服务")
+    }
+
     // 仅显式运行。自行生成唯一 label，不接受外部指定的服务，不启动测试进程。
     static func realAgent() throws {
         let label = "io.github.maccleaner.test." + UUID().uuidString.lowercased()
@@ -611,6 +767,7 @@ enum EngineTests {
         inputMethods()
         idle()
         tools()
+        bootout()
         print("只读窗口检查 · 可见窗口所属进程数", visibleWindowOwners()?.count as Any)
     }
 }
